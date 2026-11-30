@@ -113,7 +113,10 @@ class UserSyncTest {
     }
 
     private static String text(Document document, String xpath) throws Exception {
-        return XPathFactory.newInstance().newXPath().evaluate(xpath, document);
+        // The platform's format pads CDATA with indentation, which ThingWorx trims on import.
+        return XPathFactory.newInstance()
+                .newXPath()
+                .evaluate("normalize-space(" + xpath + ")", document);
     }
 
     private static int count(Document document, String xpath) throws Exception {
@@ -129,12 +132,14 @@ class UserSyncTest {
     }
 
     private static String extensionValue(String name) {
-        return "//ConfigurationTable[@name='UserExtensions']/Rows/Row[name='" + name + "']/value";
+        return "//ConfigurationTable[@name='UserExtensions']/Rows/Row[normalize-space(name)='"
+                + name
+                + "']/value";
     }
 
     private static String key(String fingerprint, String field) {
         return extensionValue("UserSshKeys")
-                + "/infoTable/Rows/Row[SshKeyFingerprint='"
+                + "/infoTable/Rows/Row[normalize-space(SshKeyFingerprint)='"
                 + fingerprint
                 + "']/"
                 + field;
