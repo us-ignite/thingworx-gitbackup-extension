@@ -133,7 +133,8 @@ final class UserSync {
             for (String attribute : STATE_ATTRIBUTES) user.removeAttribute(attribute);
             blankPasswords(user, isPasswordProperty);
         }
-        return found ? serialize(document) : xml;
+        // The file goes to Git: keep the exporter's format so only the removed lines differ.
+        return found ? PlatformXml.format(document) : xml;
     }
 
     // ---------------------------------------------------------------------------------------
