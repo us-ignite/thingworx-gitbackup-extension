@@ -6,7 +6,6 @@ import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Predicate;
 import org.junit.jupiter.api.Test;
 import org.w3c.dom.Document;
 
@@ -79,7 +78,7 @@ class PlatformXmlTest {
     @Test
     void sanitizedUserOnlyLosesTheServerLocalLines() throws Exception {
         List<String> names = new ArrayList<>();
-        Predicate<String> noPasswordProperties = property -> false;
+        EntitySecrets.Definitions noPasswordProperties = (tag, entity, property) -> false;
         String sanitized = UserSync.sanitizeExport(EXPORTED, noPasswordProperties, names);
         String expected =
                 EXPORTED.replace("         enabled=\"true\"\n", "")

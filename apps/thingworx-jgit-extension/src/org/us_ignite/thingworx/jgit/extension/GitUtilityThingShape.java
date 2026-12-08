@@ -1056,6 +1056,14 @@ public class GitUtilityThingShape extends Thing {
                             repaired,
                             CurrentUser);
                 }
+                for (GitUserContextManager.Change change :
+                        new GitUserContextManager().removeBlankKeys()) {
+                    _logger.warn(
+                            "Removed entries from user property {} for {}: {}.",
+                            change.item(),
+                            CurrentUser,
+                            change.detail());
+                }
             }
             return DapResults.success(
                     "InitUserExtensionProperties",
@@ -1527,9 +1535,13 @@ public class GitUtilityThingShape extends Thing {
                 for (int i = 0; i < gpgKeys.getRowCount(); i++) {
                     ValueCollection row = gpgKeys.getRow(i);
                     if (GpgKeyFingerprint.equalsIgnoreCase(
-                            row.getStringValue(Const.GpgKeyFingerprint)))
+                            row.getStringValue(Const.GpgKeyFingerprint))) {
+                        // The new key replaces an entry that lost its private key.
+                        if (!GitUserContextManager.hasStoredSecret(row, Const.GpgPrivateKey))
+                            continue;
                         throw new IllegalArgumentException(
                                 "A GPG key with this fingerprint already exists.");
+                    }
                     if (GpgKeyLabel != null
                             && !GpgKeyLabel.isBlank()
                             && GpgKeyLabel.equals(row.getStringValue(Const.GpgKeyLabel)))

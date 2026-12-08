@@ -84,4 +84,23 @@ class RepositoryPathTest {
                     value);
         }
     }
+
+    @Test
+    void existingFileResolvesButLinksAndFoldersDoNot(@TempDir Path root) throws Exception {
+        Path data = Files.createDirectories(root.resolve("P/Data"));
+        Path file = Files.writeString(data.resolve("T.json"), "{}");
+        Files.createSymbolicLink(data.resolve("Link.json"), file);
+        Files.createSymbolicLink(root.resolve("Linked"), data);
+        assertEquals(file, FileRepositoryManager.resolveRepositoryFile(root, "P/Data/T.json"));
+        assertEquals(
+                data.resolve("New.json"),
+                FileRepositoryManager.resolveRepositoryFile(root, "P/Data/New.json"));
+        for (String refused :
+                new String[] {"P/Data/Link.json", "Linked/T.json", "P/Data", "P/../T.json", ""}) {
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () -> FileRepositoryManager.resolveRepositoryFile(root, refused),
+                    refused);
+        }
+    }
 }

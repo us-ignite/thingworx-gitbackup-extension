@@ -6,12 +6,17 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.ByteArrayInputStream;
+import java.io.StringWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Predicate;
+import javax.xml.transform.OutputKeys;
+import javax.xml.transform.Transformer;
+import javax.xml.transform.TransformerFactory;
+import javax.xml.transform.dom.DOMSource;
+import javax.xml.transform.stream.StreamResult;
 import javax.xml.xpath.XPathConstants;
 import javax.xml.xpath.XPathFactory;
 import org.junit.jupiter.api.Test;
@@ -24,7 +29,8 @@ class UserSyncTest {
     @TempDir Path directory;
 
     /** GitPassphrase stands in for a scalar PASSWORD extension property. */
-    private static final Predicate<String> PASSWORD_PROPERTIES = "GitPassphrase"::equals;
+    private static final EntitySecrets.Definitions SECRET_PROPERTIES =
+            (tag, entity, property) -> "GitPassphrase".equals(property);
 
     private static final String KEYS_SHAPE =
             "<DataShape><FieldDefinitions>"
@@ -63,7 +69,7 @@ class UserSyncTest {
                 + "</Rows></ConfigurationTable></ConfigurationTables>";
     }
 
-    /** As the source-control export writes it: no hash, PASSWORD values blank. */
+    /** As versions before 6.20.3 exported it: key table included, PASSWORD values blank. */
     private static final String GIT_USER =
             "<Entities majorVersion=\"10\" minorVersion=\"2\" universal=\"password\"><Users>"
                     + "<User name=\"alice\" description=\"from git\" enabled=\"true\" locked=\"false\""
@@ -153,7 +159,7 @@ class UserSyncTest {
                         UserSync.prepareImport(
                                 git,
                                 new UserSync.LiveUser(LIVE_USER),
-                                PASSWORD_PROPERTIES,
+                                SECRET_PROPERTIES,
                                 "unused"));
         Element alice = user(staged);
 
@@ -171,17 +177,18 @@ class UserSyncTest {
         assertEquals("kept", text(staged, extensionValue("liveOnly")));
 
         assertEquals("c2FsdA==:a2V5MQ==", text(staged, key("SHA256:shared", "SshPrivateKey")));
-        assertEquals("renamed in git", text(staged, key("SHA256:shared", "SshKeyLabel")));
-        assertEquals("", text(staged, key("SHA256:gitonly", "SshPrivateKey")));
+        assertEquals("live label", text(staged, key("SHA256:shared", "SshKeyLabel")));
         assertEquals("c2FsdA==:a2V5Mg==", text(staged, key("SHA256:liveonly", "SshPrivateKey")));
-        assertEquals(3, count(staged, extensionValue("UserSshKeys") + "/infoTable/Rows/Row"));
+        assertEquals(2, count(staged, extensionValue("UserSshKeys") + "/infoTable/Rows/Row"));
+        assertEquals(1, count(staged, extensionValue("UserSshKeys")));
+        assertEquals(1, count(staged, extensionValue("GitPassphrase")));
     }
 
     @Test
     void newUserIsCreatedDisabledWithTheGivenPasswordAndNoSecrets() throws Exception {
         UserSync.GitUser git = UserSync.split(GIT_USER).get(0);
         Document staged =
-                parse(UserSync.prepareImport(git, null, PASSWORD_PROPERTIES, "Rand0m!Passw0rd"));
+                parse(UserSync.prepareImport(git, null, SECRET_PROPERTIES, "Rand0m!Passw0rd"));
         Element alice = user(staged);
 
         assertEquals("Rand0m!Passw0rd", alice.getAttribute("plainTextPassword"));
@@ -190,7 +197,8 @@ class UserSyncTest {
         assertFalse(alice.hasAttribute("passwordHash"));
         assertFalse(alice.hasAttribute("lockedTime"));
         assertEquals("Alice", text(staged, extensionValue("firstName")));
-        assertEquals("", text(staged, key("SHA256:shared", "SshPrivateKey")));
+        assertEquals(0, count(staged, extensionValue("UserSshKeys")));
+        assertEquals(0, count(staged, extensionValue("GitPassphrase")));
     }
 
     @Test
@@ -205,35 +213,120 @@ class UserSyncTest {
         Document staged =
                 parse(
                         UserSync.prepareImport(
-                                UserSync.split(edited).get(0), null, PASSWORD_PROPERTIES, "x"));
-        assertEquals("", text(staged, extensionValue("GitPassphrase")));
-        assertEquals("", text(staged, key("SHA256:gitonly", "SshPrivateKey")));
+                                UserSync.split(edited).get(0), null, SECRET_PROPERTIES, "x"));
+        assertEquals(0, count(staged, extensionValue("GitPassphrase")));
+        assertEquals(0, count(staged, extensionValue("UserSshKeys")));
+    }
+
+    /**
+     * Versions before 6.20.3 matched key rows on their raw text. Git files pad values with
+     * whitespace, so no row matched and every sync added blank copies of each key.
+     */
+    @Test
+    void repeatedSyncsNeverAddOrLoseKeys() throws Exception {
+        String live = LIVE_USER;
+        for (int i = 0; i < 3; i++) {
+            String git =
+                    UserSync.sanitizeExport(
+                            "<Entities><Users>" + live + "</Users></Entities>",
+                            SECRET_PROPERTIES,
+                            null);
+            Document staged =
+                    parse(
+                            UserSync.prepareImport(
+                                    UserSync.split(git).get(0),
+                                    new UserSync.LiveUser(live),
+                                    SECRET_PROPERTIES,
+                                    "x"));
+            assertEquals(2, count(staged, extensionValue("UserSshKeys") + "/infoTable/Rows/Row"));
+            assertEquals("c2FsdA==:a2V5MQ==", text(staged, key("SHA256:shared", "SshPrivateKey")));
+            assertEquals(
+                    "c2FsdA==:a2V5Mg==", text(staged, key("SHA256:liveonly", "SshPrivateKey")));
+            live = storedByThePlatform(staged);
+        }
+    }
+
+    /** The User element with its values trimmed, as ThingWorx stores an import. */
+    private static String storedByThePlatform(Document staged) throws Exception {
+        NodeList values =
+                (NodeList)
+                        XPathFactory.newInstance()
+                                .newXPath()
+                                .evaluate("//Row//*[not(*)]", staged, XPathConstants.NODESET);
+        for (int i = 0; i < values.getLength(); i++) {
+            values.item(i).setTextContent(values.item(i).getTextContent().trim());
+        }
+        StringWriter xml = new StringWriter();
+        Transformer transformer = TransformerFactory.newInstance().newTransformer();
+        transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
+        transformer.transform(new DOMSource(user(staged)), new StreamResult(xml));
+        return xml.toString();
+    }
+
+    /** A table created from an empty default has no fields; only its definition tells. */
+    @Test
+    void secretTableStoredWithoutItsFieldsIsRecognisedByItsDefinition() throws Exception {
+        EntitySecrets.Definitions defined =
+                (tag, entity, property) -> "UserSshKeys".equals(property);
+        String git = GIT_USER.replace(KEYS_SHAPE, "<DataShape><FieldDefinitions/></DataShape>");
+        Document exported = parse(UserSync.sanitizeExport(git, defined, null));
+        assertEquals(0, count(exported, extensionValue("UserSshKeys")));
+
+        Document staged =
+                parse(
+                        UserSync.prepareImport(
+                                UserSync.split(git).get(0),
+                                new UserSync.LiveUser(LIVE_USER),
+                                defined,
+                                "x"));
+        assertEquals(1, count(staged, extensionValue("UserSshKeys")));
+        assertEquals("c2FsdA==:a2V5MQ==", text(staged, key("SHA256:shared", "SshPrivateKey")));
+        assertEquals(0, count(staged, key("SHA256:gitonly", "SshKeyLabel")));
+    }
+
+    /** The live value's fields decide when neither the definition nor the Git copy does. */
+    @Test
+    void liveSecretTableReplacesAnUnrecognisedGitCopy() throws Exception {
+        String git = GIT_USER.replace(KEYS_SHAPE, "<DataShape><FieldDefinitions/></DataShape>");
+        Document staged =
+                parse(
+                        UserSync.prepareImport(
+                                UserSync.split(git).get(0),
+                                new UserSync.LiveUser(LIVE_USER),
+                                (tag, entity, property) -> false,
+                                "x"));
+        assertEquals(1, count(staged, extensionValue("UserSshKeys")));
+        assertEquals("c2FsdA==:a2V5MQ==", text(staged, key("SHA256:shared", "SshPrivateKey")));
+        assertEquals(0, count(staged, key("SHA256:gitonly", "SshKeyLabel")));
     }
 
     @Test
-    void tableWithoutPrimaryKeyKeepsTheLiveRows() throws Exception {
-        String noKeyShape = KEYS_SHAPE.replace(" aspect.isPrimaryKey=\"true\"", "");
-        String git = GIT_USER.replace(KEYS_SHAPE, noKeyShape);
-        String live = LIVE_USER.replace(KEYS_SHAPE, noKeyShape);
+    void tableWithoutSecretsStillTravels() throws Exception {
+        String shape = KEYS_SHAPE.replace("PASSWORD", "STRING");
+        String git = GIT_USER.replace(KEYS_SHAPE, shape);
+        String live = LIVE_USER.replace(KEYS_SHAPE, shape);
+        Document exported = parse(UserSync.sanitizeExport(git, SECRET_PROPERTIES, null));
+        assertEquals("git only", text(exported, key("SHA256:gitonly", "SshKeyLabel")));
+
         Document staged =
                 parse(
                         UserSync.prepareImport(
                                 UserSync.split(git).get(0),
                                 new UserSync.LiveUser(live),
-                                PASSWORD_PROPERTIES,
+                                SECRET_PROPERTIES,
                                 "x"));
-        assertEquals("live label", text(staged, key("SHA256:shared", "SshKeyLabel")));
-        assertEquals(0, count(staged, key("SHA256:gitonly", "SshKeyLabel")));
+        assertEquals("renamed in git", text(staged, key("SHA256:shared", "SshKeyLabel")));
+        assertEquals(0, count(staged, key("SHA256:liveonly", "SshKeyLabel")));
     }
 
     @Test
-    void exportRemovesHashAndStateAndBlanksEveryPassword() throws Exception {
+    void exportRemovesHashStateAndSecretExtensions() throws Exception {
         String exported =
                 "<Entities universal=\"\"><Users>"
                         + LIVE_USER
                         + "</Users><Things><Thing name=\"T\"/></Things></Entities>";
         List<String> names = new ArrayList<>();
-        Document sanitized = parse(UserSync.sanitizeExport(exported, PASSWORD_PROPERTIES, names));
+        Document sanitized = parse(UserSync.sanitizeExport(exported, SECRET_PROPERTIES, names));
         Element alice = user(sanitized);
 
         assertEquals(List.of("alice"), names);
@@ -245,9 +338,9 @@ class UserSyncTest {
         }
         assertEquals("live", alice.getAttribute("description"));
         assertEquals("Live", text(sanitized, extensionValue("firstName")));
-        assertEquals("", text(sanitized, extensionValue("GitPassphrase")));
-        assertEquals("", text(sanitized, key("SHA256:shared", "SshPrivateKey")));
-        assertEquals("live label", text(sanitized, key("SHA256:shared", "SshKeyLabel")));
+        assertEquals("kept", text(sanitized, extensionValue("liveOnly")));
+        assertEquals(0, count(sanitized, extensionValue("GitPassphrase")));
+        assertEquals(0, count(sanitized, extensionValue("UserSshKeys")));
         assertEquals(1, count(sanitized, "//Things/Thing"));
     }
 
@@ -262,7 +355,7 @@ class UserSyncTest {
         Files.writeString(thing, thingXml);
         Files.writeString(alice, "<Entities><Users>" + LIVE_USER + "</Users></Entities>");
 
-        assertEquals(List.of("alice"), UserSync.sanitizeExportIn(snapshot, PASSWORD_PROPERTIES));
+        assertEquals(List.of("alice"), UserSync.sanitizeExportIn(snapshot, SECRET_PROPERTIES));
         assertEquals(thingXml, Files.readString(thing));
         assertFalse(Files.readString(alice).contains("passwordHash"));
     }

@@ -534,6 +534,79 @@ final class GitUserContextManager {
         return repaired;
     }
 
+    /**
+     * Removes the user's GPG and SSH key entries that hold no private key. One entry stays for a
+     * GPG key that a repository still selects and that has no private key left; see {@link
+     * BlankKeys}.
+     */
+    List<Change> removeBlankKeys() throws Exception {
+        List<Change> changes = new ArrayList<>();
+        if (user == null) return changes;
+        java.util.Set<String> selected = new java.util.HashSet<>();
+        InfoTable repositories = credentials();
+        for (int i = 0; repositories != null && i < repositories.getRowCount(); i++) {
+            selected.add(text(repositories.getRow(i), Const.GpgKeyFingerprint));
+        }
+        removeBlankKeys(
+                gpgKeys(),
+                Const.UserGpgKeys,
+                Const.UserGpgKeyDataShapeName,
+                Const.GpgKeyFingerprint,
+                Const.GpgPrivateKey,
+                selected,
+                changes);
+        // A missing SSH key is always an error, so no entry has to stay.
+        removeBlankKeys(
+                sshKeys(),
+                Const.UserSshKeys,
+                Const.UserSshKeyDataShapeName,
+                Const.SshKeyFingerprint,
+                Const.SshPrivateKey,
+                java.util.Set.of(),
+                changes);
+        return changes;
+    }
+
+    private void removeBlankKeys(
+            InfoTable keys,
+            String propertyName,
+            String dataShapeName,
+            String fingerprintField,
+            String privateKeyField,
+            java.util.Set<String> required,
+            List<Change> changes)
+            throws Exception {
+        if (keys == null) return;
+        List<BlankKeys.Entry> entries = new ArrayList<>();
+        for (int i = 0; i < keys.getRowCount(); i++) {
+            ValueCollection row = keys.getRow(i);
+            entries.add(
+                    new BlankKeys.Entry(
+                            text(row, fingerprintField), hasStoredSecret(row, privateKeyField)));
+        }
+        java.util.Set<Integer> remove = BlankKeys.toRemove(entries, required);
+        if (remove.isEmpty()) return;
+        InfoTable kept = InfoTableInstanceFactory.createInfoTableFromDataShape(dataShapeName);
+        for (int i = 0; i < keys.getRowCount(); i++) {
+            if (!remove.contains(i)) kept.addRow(keys.getRow(i));
+        }
+        requireUser().setPropertyValue(propertyName, new InfoTablePrimitive(kept));
+        changes.add(
+                new Change("", propertyName, "removed", remove.size() + " without a private key"));
+    }
+
+    /**
+     * Whether a PASSWORD field holds anything. It looks at the encrypted value and never decrypts,
+     * so a value the server cannot decrypt still counts as stored.
+     */
+    static boolean hasStoredSecret(ValueCollection row, String field) throws Exception {
+        if (row.getPrimitive(field) instanceof PasswordPrimitive password) {
+            String encrypted = password.getEncryptedValue();
+            return encrypted != null && !encrypted.isBlank();
+        }
+        return !secret(row, field).isBlank();
+    }
+
     /** Returns the current user's SSH key row with this fingerprint, or {@code null}. */
     ValueCollection sshKey(String fingerprint) throws Exception {
         InfoTable keys = sshKeys();
