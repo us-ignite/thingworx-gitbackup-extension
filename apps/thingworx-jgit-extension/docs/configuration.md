@@ -171,6 +171,11 @@ of what changed. Every step is safe to repeat. The upgrade:
   cannot be converted, for example because the folders would overlap, they are left in place, the
   report says why, and synchronization is refused until they are cleared;
 - stores each user's settings tables with their data shapes, so saved rows survive a reload;
+- removes each user's GPG and SSH key entries that hold no private key, which versions 6.15.0 to
+  6.20.2 could add on every Sync to ThingWorx. This also happens when a user adds a key or saves their
+  Git settings. An entry with a private key is never removed. If a repository still selects a GPG key
+  that has no private key left, one entry stays so that commits fail instead of going out unsigned;
+  adding the key again replaces it;
 - moves the commit name and email that were saved per repository to the user's own identity.
   A user whose repositories hold different names or emails keeps them until they choose one
   under Commit identity;

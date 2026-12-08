@@ -227,6 +227,21 @@ final class FileRepositoryManager {
         return current;
     }
 
+    /** Like {@link #resolveRepositoryPath}, for a path whose last component is a file. */
+    static Path resolveRepositoryFile(Path repositoryRoot, String value) {
+        String path = validateRepositoryPath(value);
+        int slash = path.lastIndexOf('/');
+        Path folder =
+                resolveRepositoryPath(repositoryRoot, slash < 0 ? "" : path.substring(0, slash));
+        Path file = folder.resolve(path.substring(slash + 1));
+        if (path.isEmpty()
+                || (Files.exists(file, LinkOption.NOFOLLOW_LINKS)
+                        && !Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))) {
+            throw new IllegalArgumentException("Not a regular file: " + value);
+        }
+        return file;
+    }
+
     /** Returns the names of the ThingWorx projects synchronized with this repository, in order. */
     List<String> trackedProjects() {
         return trackedProjectEntries().stream().map(TrackedProject::name).toList();
@@ -604,7 +619,7 @@ final class FileRepositoryManager {
                         Const.TrackedDataTableDataShapeName);
         for (DataTableFile item : tables) {
             String mode = "";
-            Path file = resolveRepositoryPath(root, item.file());
+            Path file = resolveRepositoryFile(root, item.file());
             if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
                 try {
                     mode =
@@ -699,7 +714,7 @@ final class FileRepositoryManager {
         synchronized (StatusExportReconciler.class) {
             DataTableFile item = requireDataTableFile(name);
             Path root = git.getRepository().getWorkTree().toPath().toRealPath();
-            Path file = resolveRepositoryPath(root, item.file());
+            Path file = resolveRepositoryFile(root, item.file());
             requireNoLinkComponents(root, file);
             String content = Files.readString(file, StandardCharsets.UTF_8);
             writeDataTableFile(item.file(), TrackedDataTables.withMode(content, name, mode));
@@ -717,7 +732,7 @@ final class FileRepositoryManager {
         synchronized (StatusExportReconciler.class) {
             DataTableFile item = requireDataTableFile(name);
             Path root = git.getRepository().getWorkTree().toPath().toRealPath();
-            Path file = resolveRepositoryPath(root, item.file());
+            Path file = resolveRepositoryFile(root, item.file());
             requireNoLinkComponents(root, file);
             Files.delete(file);
             StoredConfig config = git.getRepository().getConfig();
@@ -777,8 +792,9 @@ final class FileRepositoryManager {
         }
         removeUnsyncedCollections(snapshot, tracked);
         sanitizeXmlIn(snapshot.toFile());
-        // Users are exported without their password hash, account state or secrets.
-        UserSync.sanitizeExportIn(snapshot, UserSync.passwordProperties());
+        // Password hashes, account state and PASSWORD values stay on this server.
+        UserSync.sanitizeExportIn(snapshot, EntitySecrets.DEFINITIONS);
+        EntitySecrets.removeIn(snapshot, EntitySecrets.DEFINITIONS);
         return snapshot;
     }
 
@@ -960,7 +976,7 @@ final class FileRepositoryManager {
                 try {
                     String current =
                             Files.readString(
-                                    resolveRepositoryPath(workTree, item.file()),
+                                    resolveRepositoryFile(workTree, item.file()),
                                     StandardCharsets.UTF_8);
                     String mode;
                     try {
@@ -1093,7 +1109,8 @@ final class FileRepositoryManager {
         if (failed.size() == collections.size()) return new Snapshot(null, failed);
         removeUnsyncedCollections(snapshot, tracked);
         sanitizeXmlIn(snapshot.toFile());
-        UserSync.sanitizeExportIn(snapshot, UserSync.passwordProperties());
+        UserSync.sanitizeExportIn(snapshot, EntitySecrets.DEFINITIONS);
+        EntitySecrets.removeIn(snapshot, EntitySecrets.DEFINITIONS);
         return new Snapshot(snapshot, failed);
     }
 
@@ -1416,7 +1433,7 @@ final class FileRepositoryManager {
             }
             // Each Data Table on its own: one that fails is reported and the others still import.
             try {
-                Path file = resolveRepositoryPath(root, item.file());
+                Path file = resolveRepositoryFile(root, item.file());
                 requireNoLinkComponents(root, file);
                 var thing = TrackedDataTables.find(name);
                 if (thing == null) {
@@ -1480,7 +1497,6 @@ final class FileRepositoryManager {
         List<String> imported = new ArrayList<>();
         List<String> created = new ArrayList<>();
         if (users.isEmpty()) return new UserImport(imported, created);
-        var isPasswordProperty = UserSync.passwordProperties();
         Path base = root.toRealPath();
         for (UserSync.GitUser user : users.values()) {
             Path temporary = Files.createTempDirectory(base, ".jgit-user-");
@@ -1490,7 +1506,7 @@ final class FileRepositoryManager {
                 Files.createDirectories(file.getParent());
                 Files.writeString(
                         file,
-                        UserSync.prepareImport(user, live, isPasswordProperty),
+                        UserSync.prepareImport(user, live, EntitySecrets.DEFINITIONS),
                         StandardCharsets.UTF_8);
                 importFolder(resource, "/" + temporary.getFileName() + "/0");
                 imported.add(user.name());
@@ -1548,7 +1564,7 @@ final class FileRepositoryManager {
     /** Writes a Data Table file unless it already holds exactly this content. */
     private void writeDataTableFile(String relative, String content) throws IOException {
         Path root = git.getRepository().getWorkTree().toPath().toRealPath();
-        Path file = resolveRepositoryPath(root, relative);
+        Path file = resolveRepositoryFile(root, relative);
         requireNoLinkComponents(root, file);
         byte[] bytes = content.getBytes(StandardCharsets.UTF_8);
         if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)
@@ -1686,6 +1702,7 @@ final class FileRepositoryManager {
                                 + " ThingWorx refuses to update it. Delete and recreate the key,"
                                 + " then sync again.");
             }
+            restoreSecrets(staged, project, failures);
             if (!containsXmlFile(staged.toFile())) return false;
             try {
                 importFolder(resource, "/" + temporary.getFileName() + "/0");
@@ -1700,6 +1717,36 @@ final class FileRepositoryManager {
             return importEach(resource, staged, project, failures);
         } finally {
             deleteRecursively(temporary);
+        }
+    }
+
+    /**
+     * Puts each live entity's PASSWORD values into its staged file, see {@link EntitySecrets}. An
+     * entity whose secrets cannot be preserved is added to {@code failures} and not imported, since
+     * importing it would erase them.
+     */
+    private void restoreSecrets(Path staged, String project, SyncFailures failures)
+            throws IOException {
+        List<File> files = new ArrayList<>();
+        collectXmlFilesOnDisk(staged.toFile(), files);
+        for (File file : files) {
+            Path path = file.toPath();
+            String xml = Files.readString(path, StandardCharsets.UTF_8);
+            try {
+                String prepared =
+                        EntitySecrets.prepareImport(
+                                xml, EntitySecrets.DEFINITIONS, EntitySecrets::readLive);
+                if (!prepared.equals(xml)) {
+                    Files.writeString(path, prepared, StandardCharsets.UTF_8);
+                }
+            } catch (Exception e) {
+                String relative = staged.relativize(path).toString().replace('\\', '/');
+                String name = file.getName().replaceFirst("\\.xml$", "");
+                failures.add(
+                        project, collectionOfPath(relative), SyncFailures.entityName(xml, name), e);
+                warn("Could not preserve the secrets of '{}' in {}", relative, e);
+                Files.delete(path);
+            }
         }
     }
 

@@ -1,14 +1,20 @@
 package org.us_ignite.thingworx.jgit.test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.us_ignite.thingworx.jgit.test.util.ServiceResultAssertions.assertSuccess;
 import static org.us_ignite.thingworx.jgit.test.util.ServiceResultAssertions.responseRows;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import java.net.URI;
+import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.Base64;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -268,5 +274,126 @@ public class GpgKeyVisibilityTest {
                 "",
                 credRows.get(0).getAsJsonObject().get("GpgKeyFingerprint").getAsString(),
                 "Delete by label should clear the repository signing reference");
+    }
+
+    /** Entries without a private key, as Sync to ThingWorx used to add them, are cleaned up. */
+    @Test
+    void upgradeRemovesKeysWithoutAPrivateKey() throws Exception {
+        var key = new JsonObject();
+        key.addProperty("GpgPrivateKey", testPrivateKey);
+        key.addProperty("GpgKeyPassphrase", "test-passphrase");
+        key.addProperty("GpgKeyLabel", "blank-key-test");
+        assertSuccess(callUtility("GpgKeyCreate", key));
+        var settings = new JsonObject();
+        settings.addProperty("GitThing", "GIT.Repo.BlankKeys.Test");
+        settings.addProperty("GitCommitterUser", "testuser");
+        settings.addProperty("GpgKeyFingerprint", testFingerprint);
+        assertSuccess(callUtility("GitCredentialCreate", settings));
+
+        // Blank copies in front of the real key: only the real key stays, and it still works.
+        JsonObject table = storedGpgKeys();
+        JsonArray withRealKey = blankRows(testFingerprint, testFingerprint, "DEAD");
+        withRealKey.addAll(table.getAsJsonArray("rows"));
+        table.add("rows", withRealKey);
+        storeGpgKeys(table);
+        assertEquals(4, verifyAll().size(), "The blank entries should be stored");
+        assertSuccess(callUtility("RunUpgrade", new JsonObject()));
+        JsonArray kept = verifyAll();
+        assertEquals(1, kept.size(), kept.toString());
+        assertTrue(kept.get(0).getAsJsonObject().get("Valid").getAsBoolean(), kept.toString());
+
+        // Only blank copies left: one stays for the key the repository selects.
+        table.add("rows", blankRows(testFingerprint, testFingerprint, "DEAD"));
+        storeGpgKeys(table);
+        assertSuccess(callUtility("RunUpgrade", new JsonObject()));
+        kept = verifyAll();
+        assertEquals(1, kept.size(), kept.toString());
+        JsonObject placeholder = kept.get(0).getAsJsonObject();
+        assertEquals(testFingerprint, placeholder.get("GpgKeyFingerprint").getAsString());
+        assertFalse(placeholder.get("Valid").getAsBoolean(), kept.toString());
+
+        // Adding the key again replaces the entry that stayed.
+        assertSuccess(callUtility("GpgKeyCreate", key));
+        kept = verifyAll();
+        assertEquals(1, kept.size(), kept.toString());
+        assertTrue(kept.get(0).getAsJsonObject().get("Valid").getAsBoolean(), kept.toString());
+
+        var delete = new JsonObject();
+        delete.addProperty("GpgKeyFingerprint", testFingerprint);
+        assertSuccess(callUtility("GpgKeyDelete", delete));
+    }
+
+    private static JsonArray blankRows(String... fingerprints) {
+        JsonArray rows = new JsonArray();
+        for (String fingerprint : fingerprints) {
+            JsonObject row = new JsonObject();
+            row.addProperty("GpgKeyFingerprint", fingerprint);
+            row.addProperty("GpgPrivateKey", "");
+            row.addProperty("GpgKeyPassphrase", "");
+            rows.add(row);
+        }
+        return rows;
+    }
+
+    private JsonArray verifyAll() throws Exception {
+        var all = new JsonObject();
+        all.addProperty("All", true);
+        return responseRows(callUtility("VerifyGpgKey", all));
+    }
+
+    private String callUtility(String service, JsonObject body) throws Exception {
+        return stack.httpClient
+                .send(
+                        stack.thingworx
+                                .serviceRequest("GIT.Utility.Thing", service, body.toString())
+                                .timeout(Duration.ofSeconds(60))
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString())
+                .body();
+    }
+
+    private JsonObject storedGpgKeys() throws Exception {
+        var response =
+                stack.httpClient.send(
+                        userProperty("UserGpgKeys").GET().build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode());
+        JsonObject property =
+                JsonParser.parseString(response.body())
+                        .getAsJsonObject()
+                        .getAsJsonArray("rows")
+                        .get(0)
+                        .getAsJsonObject();
+        return property.getAsJsonObject("UserGpgKeys");
+    }
+
+    private void storeGpgKeys(JsonObject table) throws Exception {
+        JsonObject body = new JsonObject();
+        body.add("UserGpgKeys", table);
+        var response =
+                stack.httpClient.send(
+                        userProperty("UserGpgKeys")
+                                .PUT(HttpRequest.BodyPublishers.ofString(body.toString()))
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode(), "Could not store UserGpgKeys");
+    }
+
+    private HttpRequest.Builder userProperty(String name) {
+        String login = credentials.thingworxAdminUser + ":" + credentials.thingworxAdminPass;
+        return HttpRequest.newBuilder(
+                        URI.create(
+                                stack.thingworx.getExternalUrl()
+                                        + "/Thingworx/Users/"
+                                        + credentials.thingworxAdminUser
+                                        + "/Properties/"
+                                        + name))
+                .timeout(Duration.ofSeconds(30))
+                .header(
+                        "Authorization",
+                        "Basic " + Base64.getEncoder().encodeToString(login.getBytes()))
+                .header("Accept", "application/json")
+                .header("Content-Type", "application/json")
+                .header("X-XSRF-TOKEN", "TWX-XSRF-TOKEN-VALUE");
     }
 }

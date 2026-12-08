@@ -127,11 +127,14 @@ final class TrackedDataTables {
         return List.copyOf(key);
     }
 
-    /** Field names of the table's DataShape. */
-    private static List<String> fieldNames(DataShapeDefinition shape) {
+    /**
+     * Field names of the table's DataShape: the secret ones, which stay on the server, or the
+     * others. See {@link EntitySecrets}.
+     */
+    private static List<String> fieldNames(DataShapeDefinition shape, boolean secret) {
         List<String> names = new ArrayList<>();
         for (FieldDefinition field : shape.getFields().getOrderedFieldsByOrdinal()) {
-            names.add(field.getName());
+            if (EntitySecrets.isSecret(field) == secret) names.add(field.getName());
         }
         return names;
     }
@@ -147,6 +150,15 @@ final class TrackedDataTables {
                             + "' has no primary key in its DataShape, so its rows cannot be"
                             + " synchronized.");
         }
+        for (String field : fieldNames(shape, true)) {
+            if (key.contains(field)) {
+                throw new IllegalArgumentException(
+                        "Data Table '"
+                                + table.getName()
+                                + "' has PASSWORD values in its primary key, so its rows cannot be"
+                                + " synchronized.");
+            }
+        }
         return key;
     }
 
@@ -155,7 +167,7 @@ final class TrackedDataTables {
         requireServicePermission(table, GET_ENTRIES);
         List<String> key = requirePrimaryKey(table);
         DataShapeDefinition shape = table.getDataShape();
-        List<String> fields = fieldNames(shape);
+        List<String> fields = fieldNames(shape, false);
         InfoTable entries = readEntries(table);
         List<JSONObject> rows = new ArrayList<>();
         for (int i = 0; i < entries.getRowCount(); i++) {
@@ -289,7 +301,7 @@ final class TrackedDataTables {
     /**
      * Writes the rows of a file into the table: adds or updates every row by primary key and, in
      * {@link #MIRROR} mode, deletes the rows whose key is not in the file. Fields not in the file
-     * are written empty, as in the file.
+     * are written empty, as in the file, except secret fields, which keep their live values.
      */
     static ImportCount importRows(DataTableThing table, String content, boolean mirror)
             throws Exception {
@@ -300,12 +312,23 @@ final class TrackedDataTables {
         }
         List<String> key = requirePrimaryKey(table);
         DataShapeDefinition shape = table.getDataShape();
+        List<String> secretFields = fieldNames(shape, true);
+        Map<String, ValueCollection> live = new LinkedHashMap<>();
+        if (!secretFields.isEmpty()) {
+            requireServicePermission(table, GET_ENTRIES);
+            InfoTable entries = readEntries(table);
+            for (int i = 0; i < entries.getRowCount(); i++) {
+                live.put(rowKey(entries.getRow(i), key), entries.getRow(i));
+            }
+        }
         InfoTable values = new InfoTable(shape);
         Map<String, Boolean> keys = new LinkedHashMap<>();
         for (JSONObject json : parseRows(content, table.getName())) {
             JSONObject row = new JSONObject();
             for (String field : json.keySet()) {
-                if (shape.hasField(field)) row.put(field, json.get(field));
+                if (shape.hasField(field) && !secretFields.contains(field)) {
+                    row.put(field, json.get(field));
+                }
             }
             ValueCollection typed = ValueCollection.fromJSONTyped(row, shape);
             String rowKey = rowKey(typed, key);
@@ -324,6 +347,12 @@ final class TrackedDataTables {
                                 + "' has more than one row with primary key "
                                 + rowKey
                                 + ".");
+            }
+            ValueCollection current = live.get(rowKey);
+            for (String field : secretFields) {
+                if (current != null && current.getPrimitive(field) != null) {
+                    typed.put(field, current.getPrimitive(field));
+                }
             }
             values.addRow(typed);
         }

@@ -31,6 +31,7 @@ import org.slf4j.Logger;
  *
  * <ul>
  *   <li>stores their settings tables with their data shapes, so saved rows survive a reload;
+ *   <li>removes GPG and SSH key entries without a private key, see {@link BlankKeys};
  *   <li>moves the commit name and email kept per repository to the user's own identity; and
  *   <li>copies the repository-wide sign-in to each remote of the repository and removes the
  *       repository-wide copy, and deletes sign-in saved for remotes that no longer exist.
@@ -199,7 +200,8 @@ final class UpgradeManager {
                     step("user", name, repaired, "repaired", "stored again with its data shape");
                 }
                 List<GitUserContextManager.Change> changes =
-                        new ArrayList<>(settings.moveLegacyIdentity());
+                        new ArrayList<>(settings.removeBlankKeys());
+                changes.addAll(settings.moveLegacyIdentity());
                 if (perRemote) {
                     changes.addAll(settings.moveRepositorySignIn(remotes));
                     changes.addAll(settings.pruneRemovedRemotes(remotes));

@@ -99,6 +99,27 @@ The project's own `Projects/<ProjectName>.xml` is always synchronized. Changing 
 deletes or moves files: files of a type you deselect stay in the repository, unchanged, until you
 remove them yourself.
 
+## Passwords and other secrets
+
+PASSWORD values belong to the server they were entered on. For every entity type, they are never
+written to Git, and Sync to ThingWorx keeps the ones on the server:
+
+| Where the PASSWORD is | In Git | Sync to ThingWorx |
+|---|---|---|
+| A property that is a PASSWORD, or an INFOTABLE with a PASSWORD field | The property value is left out | Keeps the server's value |
+| A configuration table with several rows and a PASSWORD field | The table is left out | Keeps the server's table |
+| A single-row configuration table, such as a database connection | Kept, with a blank password | Takes the settings from Git and keeps the server's password |
+| A Data Table field | The field is left out of each row | Keeps the server's value for rows with the same primary key |
+
+On a server that does not have the entity yet, the passwords are blank: enter them there. A PASSWORD
+typed into a file in Git is ignored. Secrets are copied in their encrypted form and never decrypted.
+An entity whose secrets cannot be read is reported and not imported. A Data Table with a PASSWORD
+field in its primary key cannot be tracked.
+
+Earlier versions blanked these passwords on the server at each Sync to ThingWorx. After upgrading,
+check the passwords of database connections and similar entities in tracked projects, and expect one
+change in Git for each entity whose secret tables or properties are now left out.
+
 ## Users
 
 Users in a tracked project travel through Git like any other entity, except for what belongs to the
@@ -106,19 +127,23 @@ server they live on. That is never written to Git, and an import never changes i
 
 - the password hash;
 - account state: `enabled`, `locked` and `lockedTime`;
-- every PASSWORD value in the user's extension properties, such as SSH and GPG private keys, key
-  passphrases and per-remote Git sign-ins. This applies to PASSWORD properties and to the PASSWORD
-  fields of INFOTABLE properties.
+- every extension property that holds secrets, as described above. This covers the user's SSH keys,
+  GPG keys, per-remote sign-ins and per-repository settings.
 
 Everything else is exported and imported: description, tags, home mashups, project, permissions,
-avatar, and every non-secret extension property (names, email addresses, Git identity, public keys,
-key labels and fingerprints).
+avatar, and every other extension property (names, email addresses, Git identity). Each user adds
+their keys and Git sign-ins on each server.
 
 On import, the extension builds each User's file from the Git copy plus that user's live hash,
-account state and server-encrypted secrets, and imports it on its own. The secrets are never
-decrypted. Within an INFOTABLE property that has PASSWORD fields, rows are matched on the primary
-key: a matched row keeps its secrets, and a row only the server has is kept. An extension property
-the Git copy does not have keeps its server value.
+account state and secret extension properties, and imports it on its own. The secrets are never
+decrypted. An extension property the Git copy does not have keeps its server value.
+
+Versions 6.15.0 to 6.20.2 exported these tables with blank PASSWORD values, and each import could add
+another copy of every key without its private key. An import now ignores the tables in Git, and the
+next Sync from ThingWorx removes them from the User files, so expect one change per affected User
+after upgrading. The upgrade also removes the copies already on a server; see
+[Upgrading from earlier versions](configuration.md#upgrading-from-earlier-versions). A user whose
+private key was lost has to add it again.
 
 A User that exists in Git but not on the server is created **disabled**, with a random password
 nobody knows. The result of Sync to ThingWorx names it: set a password and enable it. A User that
