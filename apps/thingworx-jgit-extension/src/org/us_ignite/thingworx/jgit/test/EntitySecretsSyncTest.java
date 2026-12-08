@@ -49,9 +49,9 @@ class EntitySecretsSyncTest {
                 "CreateDataShape",
                 "{'name':'Secrets.Shape','projectName':'Secrets','fields':{'dataShape':"
                         + "{'fieldDefinitions':{}},'rows':[]}}");
-        addField("k", "STRING", true);
-        addField("note", "STRING", false);
-        addField("secret", "PASSWORD", false);
+        addField("Secrets.Shape", "k", "STRING", true);
+        addField("Secrets.Shape", "note", "STRING", false);
+        addField("Secrets.Shape", "secret", "PASSWORD", false);
 
         createThing("Secrets.Thing", "GenericThing");
         addProperty("plain", "STRING", "");
@@ -80,20 +80,14 @@ class EntitySecretsSyncTest {
         settings.addProperty("password", encrypt("four"));
         setTable("Things/Secrets.Database", "ConnectionInfo", connection);
 
-        createThing("Secrets.DataTable", "DataTable");
-        service("Things/Secrets.DataTable", "SetDataShape", "{'name':'Secrets.Shape'}");
-        service("Things/Secrets.DataTable", "EnableThing", "{}");
-        service("Things/Secrets.DataTable", "RestartThing", "{}");
-        JsonObject entry = new JsonObject();
+        createDataTable("Secrets.DataTable", "Secrets.Shape");
         logins.add("rows", rows("entry", encrypt("five")));
-        entry.add("values", logins);
-        entry.addProperty("sourceType", "Thing");
-        service("Things/Secrets.DataTable", "AddDataTableEntries", entry.toString());
+        addEntries("Secrets.DataTable", logins);
 
         service(
                 "Resources/EntityServices",
                 "CreateUser",
-                "{'name':'secrets.user','password':'S3cret!Passw0rd#123'}");
+                "{'name':'secrets.user','password':'" + credentials.thingworxAdminPass + "'}");
         service("Users/secrets.user", "SetProjectName", "{'projectName':'Secrets'}");
         assertSuccess(service("Things/GIT.Utility.Thing", "SshKeyGenerate", "{}"));
         JsonObject keys = new JsonObject();
@@ -118,10 +112,6 @@ class EntitySecretsSyncTest {
                                 + "','GitCommitterPassword':'"
                                 + credentials.giteaPass
                                 + "','GitCommitterEmail':'a@example.com','GitCommitterFullName':'A'}"));
-        assertSuccess(
-                repository(
-                        "AddTrackedDataTable",
-                        "{'ProjectName':'Secrets','DataTableName':'Secrets.DataTable'}"));
     }
 
     @AfterAll
@@ -143,12 +133,9 @@ class EntitySecretsSyncTest {
             assertFalse(thing.contains("<table>"), thing);
             assertFalse(thing.contains("login"), thing);
             String database = file("Secrets.Database.xml");
-            assertTrue(database.contains("dbuser"), database);
+            assertFalse(database.contains("ConnectionInfo"), database);
             assertFalse(file("secrets.user.xml").contains("UserSshKeys"));
-            String dataTable = file("Secrets.DataTable.json");
-            assertTrue(dataTable.contains("entry") && dataTable.contains("a note"), dataTable);
-            assertFalse(dataTable.contains("\"secret\""), dataTable);
-            String everything = thing + database + file("secrets.user.xml") + dataTable;
+            String everything = thing + database + file("secrets.user.xml");
             before.forEach((name, secret) -> assertFalse(everything.contains(secret), name));
 
             // Not a secret, so Git's value replaces it.
@@ -165,6 +152,48 @@ class EntitySecretsSyncTest {
                             .get("userName")
                             .getAsString());
         }
+    }
+
+    @Test
+    void dataTableWithAPasswordFieldIsNotTracked() throws Exception {
+        String available = repository("GetAvailableDataTables", "{}");
+        assertFalse(available.contains("Secrets.DataTable"), available);
+        String result = repository("AddTrackedDataTable", "{'DataTableName':'Secrets.DataTable'}");
+        assertTrue(result.contains("has a PASSWORD field"), result);
+    }
+
+    /** The table was tracked before its DataShape got a PASSWORD field. */
+    @Test
+    void trackedDataTableThatGetsAPasswordFieldIsLeftOut() throws Exception {
+        service(
+                "Resources/EntityServices",
+                "CreateDataShape",
+                "{'name':'Secrets.LaterShape','projectName':'Secrets','fields':{'dataShape':"
+                        + "{'fieldDefinitions':{}},'rows':[]}}");
+        addField("Secrets.LaterShape", "k", "STRING", true);
+        createDataTable("Secrets.Later", "Secrets.LaterShape");
+        assertSuccess(repository("AddTrackedDataTable", "{'DataTableName':'Secrets.Later'}"));
+        assertSuccess(repository("Add", "{'All':true}"));
+        addField("Secrets.LaterShape", "secret", "PASSWORD", false);
+        service("Things/Secrets.Later", "RestartThing", "{}");
+        JsonObject entries = table("Things/Secrets.Thing", "Logins");
+        JsonArray rows = rows("later", encrypt("six"));
+        rows.get(0).getAsJsonObject().remove("note");
+        entries.getAsJsonObject("dataShape").getAsJsonObject("fieldDefinitions").remove("note");
+        entries.add("rows", rows);
+        addEntries("Secrets.Later", entries);
+
+        // The file in Git has no rows and mirrors, so importing it would delete the live one.
+        String before = service("Things/Secrets.Later", "GetDataTableEntries", "{}");
+        assertTrue(secret(before, "secret").length() > 20, before);
+        String imported = repository("SyncToThingWorx", "{'Force':true}");
+        assertSuccess(imported);
+        assertTrue(imported.contains("its rows stay on this server"), imported);
+        assertEquals(before, service("Things/Secrets.Later", "GetDataTableEntries", "{}"));
+
+        sync("SyncFromThingWorx");
+        String tracked = repository("GetTrackedDataTables", "{}");
+        assertFalse(tracked.contains("Secrets.Later"), tracked);
     }
 
     /** Runs a sync and requires that no item failed. */
@@ -213,9 +242,24 @@ class EntitySecretsSyncTest {
         return rows;
     }
 
-    private void addField(String name, String type, boolean key) throws Exception {
+    private void createDataTable(String name, String dataShape) throws Exception {
+        createThing(name, "DataTable");
+        service("Things/" + name, "SetDataShape", "{'name':'" + dataShape + "'}");
+        service("Things/" + name, "EnableThing", "{}");
+        service("Things/" + name, "RestartThing", "{}");
+    }
+
+    private void addEntries(String dataTable, JsonObject values) throws Exception {
+        JsonObject body = new JsonObject();
+        body.add("values", values);
+        body.addProperty("sourceType", "Thing");
+        service("Things/" + dataTable, "AddDataTableEntries", body.toString());
+    }
+
+    private void addField(String dataShape, String name, String type, boolean key)
+            throws Exception {
         service(
-                "DataShapes/Secrets.Shape",
+                "DataShapes/" + dataShape,
                 "AddFieldDefinition",
                 "{'name':'"
                         + name

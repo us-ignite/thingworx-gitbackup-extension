@@ -101,24 +101,25 @@ remove them yourself.
 
 ## Passwords and other secrets
 
-PASSWORD values belong to the server they were entered on. For every entity type, they are never
-written to Git, and Sync to ThingWorx keeps the ones on the server:
+PASSWORD values belong to the server they were entered on. For every entity type, a PASSWORD value,
+and any table that contains one, is left out of Git, and Sync to ThingWorx keeps what the server has:
 
-| Where the PASSWORD is | In Git | Sync to ThingWorx |
-|---|---|---|
-| A property that is a PASSWORD, or an INFOTABLE with a PASSWORD field | The property value is left out | Keeps the server's value |
-| A configuration table with several rows and a PASSWORD field | The table is left out | Keeps the server's table |
-| A single-row configuration table, such as a database connection | Kept, with a blank password | Takes the settings from Git and keeps the server's password |
-| A Data Table field | The field is left out of each row | Keeps the server's value for rows with the same primary key |
+- **Properties:** a PASSWORD property, or an INFOTABLE property with a PASSWORD field, has no value in
+  Git. Its definition is still synchronized.
+- **Configuration tables:** a table with a PASSWORD field is left out whole, including its other
+  settings. For a Database Thing that is `ConnectionInfo`, with the JDBC URL and user name; for a
+  directory service, the LDAP connection.
+- **Data Tables:** one with a PASSWORD field in its DataShape cannot be
+  [tracked](configuration.md#tracked-data-tables).
 
-On a server that does not have the entity yet, the passwords are blank: enter them there. A PASSWORD
-typed into a file in Git is ignored. Secrets are copied in their encrypted form and never decrypted.
-An entity whose secrets cannot be read is reported and not imported. A Data Table with a PASSWORD
-field in its primary key cannot be tracked.
+On a server that does not have the entity yet, these values and tables start at their defaults: enter
+them there. Any found in a file in Git are ignored. The server's own are copied in their encrypted
+form and never decrypted. An entity whose secrets cannot be read is reported and not imported.
 
 Earlier versions blanked these passwords on the server at each Sync to ThingWorx. After upgrading,
 check the passwords of database connections and similar entities in tracked projects, and expect one
 change in Git for each entity whose secret tables or properties are now left out.
+Connection settings removed from Git this way stay on the server.
 
 ## Users
 

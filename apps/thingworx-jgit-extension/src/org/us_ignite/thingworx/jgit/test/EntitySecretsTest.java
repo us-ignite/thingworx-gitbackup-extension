@@ -7,12 +7,24 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.w3c.dom.Document;
 
 class EntitySecretsTest {
-    /** Only the property named {@code inherited} is a PASSWORD by its definition. */
+    /** The property {@code inherited} and the DataShape {@code Keys} are defined as secret. */
     private static final EntitySecrets.Definitions DEFINITIONS =
-            (tag, entity, property) -> "inherited".equals(property);
+            new EntitySecrets.Definitions() {
+                @Override
+                public boolean isSecret(String tag, String entity, String property) {
+                    return "inherited".equals(property);
+                }
+
+                @Override
+                public boolean isSecretShape(String dataShape) {
+                    return "Keys".equals(dataShape);
+                }
+            };
 
     private static final String SHAPE =
             "<DataShape><FieldDefinitions><FieldDefinition baseType=\"STRING\" name=\"url\"/>"
@@ -49,24 +61,29 @@ class EntitySecretsTest {
         return EntitySecrets.prepareImport(git, DEFINITIONS, (collection, name) -> live);
     }
 
-    @Test
-    void singleRowTableTakesSettingsFromGitAndThePasswordFromTheServer() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void tableWithAPasswordStaysOnTheServer(boolean multiRow) throws Exception {
         String git =
-                document("universal=\"password\"", entity(table("C", false, "new", "git"), ""));
-        String staged = prepare(git, entity(table("C", false, "old", "live"), ""));
-        assertTrue(staged.contains("<url>new</url>"), staged);
+                document("universal=\"password\"", entity(table("C", multiRow, "git", "git"), ""));
+        String staged = prepare(git, entity(table("C", multiRow, "old", "live"), ""));
+        assertTrue(staged.contains("<url>old</url>"), staged);
         assertTrue(staged.contains("<pw>live</pw>"), staged);
         assertFalse(staged.contains("git"), staged);
+        assertFalse(prepare(git, null).contains("<ConfigurationTable "), "A new entity has none");
     }
 
+    /** An empty inner table carries no fields, so only its DataShape tells. */
     @Test
-    void multiRowTableStaysOnTheServer() throws Exception {
-        String git =
-                document("universal=\"password\"", entity(table("C", true, "git", ""), "<x/>"));
-        String staged = prepare(git, entity(table("C", true, "old", "live"), ""));
+    void tableWithAPasswordInsideItsRowsStaysOnTheServer() throws Exception {
+        String inner = "<DataShape><FieldDefinitions><FieldDefinition baseType=\"INFOTABLE\"";
+        String shape =
+                inner + " aspect.dataShape=\"Keys\" name=\"k\"/></FieldDefinitions></DataShape>";
+        String git = document("", entity(table("C", false, "git", "").replace(SHAPE, shape), ""));
+        String live = entity(table("C", false, "old", "").replace(SHAPE, shape), "");
+        String staged = prepare(git, live);
         assertTrue(staged.contains("<url>old</url>"), staged);
         assertFalse(staged.contains("git"), staged);
-        assertFalse(prepare(git, null).contains("<ConfigurationTable "), "A new entity has none");
     }
 
     /** ThingWorx 10.2 exports no version, and without one it discards encrypted values. */

@@ -5257,7 +5257,8 @@ public class GitRepositoryShape extends Thing {
      * Tracks a Data Table by writing its file. The file is left untracked by Git for review; Sync
      * to ThingWorx imports it once it is added or committed.
      *
-     * @param DataTableName a Data Table in a tracked project, with a primary key
+     * @param DataTableName a Data Table in a tracked project, with a primary key and no PASSWORD
+     *     field
      * @param Mode {@code Mirror} (the default) or {@code Upsert}, stored in the file
      * @return a {@code GIT.StringResult.DataShape} status table
      */
@@ -5282,7 +5283,7 @@ public class GitRepositoryShape extends Thing {
             if (table == null) {
                 throw new IllegalArgumentException("Data Table '" + name + "' was not found.");
             }
-            TrackedDataTables.requirePrimaryKey(table);
+            TrackedDataTables.requireSyncable(table);
             var fileRepo = new FileRepositoryManager(resolveTargetThing());
             repoName = fileRepo.repositoryThingName();
             String file;

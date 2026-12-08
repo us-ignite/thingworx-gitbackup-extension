@@ -74,11 +74,16 @@ How each sync treats the files:
   ThingWorx since then are reported, like changed entities, before Sync to ThingWorx overwrites
   them. The hash covers only the rows, so changing the mode does not trigger the warning.
 
+A Data Table with a PASSWORD field in its DataShape is never synchronized; see
+[Passwords and other secrets](import-export.md#passwords-and-other-secrets). If a tracked table has
+one, Sync to ThingWorx leaves its rows alone, and Sync from ThingWorx deletes its file, leaving the
+deletion unstaged for review.
+
 | Service | What it does |
 |---|---|
 | `GetTrackedDataTables` | Lists the tracked tables, each with its `Mode`, `File` and `InGit`. `InGit` tells whether Git tracks the file. |
-| `GetAvailableDataTables` | Lists the Data Tables in the tracked projects that have no file yet. |
-| `AddTrackedDataTable` | Writes a table's file with `Mode` `Mirror` (default) or `Upsert`. Commit the file to share it. The table must have a primary key, and its project must be tracked. |
+| `GetAvailableDataTables` | Lists the Data Tables in the tracked projects that have no file yet, except those with a PASSWORD field. |
+| `AddTrackedDataTable` | Writes a table's file with `Mode` `Mirror` (default) or `Upsert`. Commit the file to share it. The table must have a primary key and no PASSWORD field, and its project must be tracked. |
 | `SetTrackedDataTableMode` | Changes the `mode` in a table's file. |
 | `RemoveTrackedDataTable` | Deletes a table's file, leaving the deletion unstaged for review. The rows in ThingWorx are never changed. |
 
