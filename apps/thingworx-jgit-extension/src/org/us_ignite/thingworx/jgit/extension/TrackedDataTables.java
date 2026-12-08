@@ -127,20 +127,39 @@ final class TrackedDataTables {
         return List.copyOf(key);
     }
 
-    /**
-     * Field names of the table's DataShape: the secret ones, which stay on the server, or the
-     * others. See {@link EntitySecrets}.
-     */
-    private static List<String> fieldNames(DataShapeDefinition shape, boolean secret) {
+    /** Field names of the table's DataShape. */
+    private static List<String> fieldNames(DataShapeDefinition shape) {
         List<String> names = new ArrayList<>();
         for (FieldDefinition field : shape.getFields().getOrderedFieldsByOrdinal()) {
-            if (EntitySecrets.isSecret(field) == secret) names.add(field.getName());
+            names.add(field.getName());
         }
         return names;
     }
 
-    /** Refuses a table without a primary key: its rows cannot be matched to update or delete. */
-    static List<String> requirePrimaryKey(DataTableThing table) {
+    /** Whether the table contains PASSWORD values, so its rows stay on the server. */
+    static boolean hasSecrets(DataTableThing table) {
+        DataShapeDefinition shape = table.getDataShape();
+        if (shape == null) return false;
+        for (FieldDefinition field : shape.getFields().getOrderedFieldsByOrdinal()) {
+            if (EntitySecrets.isSecret(field)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Refuses a table whose rows cannot be synchronized: one with PASSWORD values (see {@link
+     * EntitySecrets}), or one without a primary key to match rows by.
+     *
+     * @return the primary key fields
+     */
+    static List<String> requireSyncable(DataTableThing table) {
+        if (hasSecrets(table)) {
+            throw new IllegalArgumentException(
+                    "Data Table '"
+                            + table.getName()
+                            + "' has a PASSWORD field in its DataShape, so its rows stay on this"
+                            + " server and cannot be synchronized.");
+        }
         DataShapeDefinition shape = table.getDataShape();
         List<String> key = shape == null ? List.of() : primaryKey(shape);
         if (key.isEmpty()) {
@@ -150,24 +169,15 @@ final class TrackedDataTables {
                             + "' has no primary key in its DataShape, so its rows cannot be"
                             + " synchronized.");
         }
-        for (String field : fieldNames(shape, true)) {
-            if (key.contains(field)) {
-                throw new IllegalArgumentException(
-                        "Data Table '"
-                                + table.getName()
-                                + "' has PASSWORD values in its primary key, so its rows cannot be"
-                                + " synchronized.");
-            }
-        }
         return key;
     }
 
     /** Reads every row of the table and returns the file content, with {@code mode}. */
     static String export(DataTableThing table, String mode) throws Exception {
         requireServicePermission(table, GET_ENTRIES);
-        List<String> key = requirePrimaryKey(table);
+        List<String> key = requireSyncable(table);
         DataShapeDefinition shape = table.getDataShape();
-        List<String> fields = fieldNames(shape, false);
+        List<String> fields = fieldNames(shape);
         InfoTable entries = readEntries(table);
         List<JSONObject> rows = new ArrayList<>();
         for (int i = 0; i < entries.getRowCount(); i++) {
@@ -301,7 +311,7 @@ final class TrackedDataTables {
     /**
      * Writes the rows of a file into the table: adds or updates every row by primary key and, in
      * {@link #MIRROR} mode, deletes the rows whose key is not in the file. Fields not in the file
-     * are written empty, as in the file, except secret fields, which keep their live values.
+     * are written empty, as in the file.
      */
     static ImportCount importRows(DataTableThing table, String content, boolean mirror)
             throws Exception {
@@ -310,25 +320,14 @@ final class TrackedDataTables {
             requireServicePermission(table, GET_ENTRIES);
             requireServicePermission(table, DELETE_ENTRIES);
         }
-        List<String> key = requirePrimaryKey(table);
+        List<String> key = requireSyncable(table);
         DataShapeDefinition shape = table.getDataShape();
-        List<String> secretFields = fieldNames(shape, true);
-        Map<String, ValueCollection> live = new LinkedHashMap<>();
-        if (!secretFields.isEmpty()) {
-            requireServicePermission(table, GET_ENTRIES);
-            InfoTable entries = readEntries(table);
-            for (int i = 0; i < entries.getRowCount(); i++) {
-                live.put(rowKey(entries.getRow(i), key), entries.getRow(i));
-            }
-        }
         InfoTable values = new InfoTable(shape);
         Map<String, Boolean> keys = new LinkedHashMap<>();
         for (JSONObject json : parseRows(content, table.getName())) {
             JSONObject row = new JSONObject();
             for (String field : json.keySet()) {
-                if (shape.hasField(field) && !secretFields.contains(field)) {
-                    row.put(field, json.get(field));
-                }
+                if (shape.hasField(field)) row.put(field, json.get(field));
             }
             ValueCollection typed = ValueCollection.fromJSONTyped(row, shape);
             String rowKey = rowKey(typed, key);
@@ -347,12 +346,6 @@ final class TrackedDataTables {
                                 + "' has more than one row with primary key "
                                 + rowKey
                                 + ".");
-            }
-            ValueCollection current = live.get(rowKey);
-            for (String field : secretFields) {
-                if (current != null && current.getPrimitive(field) != null) {
-                    typed.put(field, current.getPrimitive(field));
-                }
             }
             values.addRow(typed);
         }

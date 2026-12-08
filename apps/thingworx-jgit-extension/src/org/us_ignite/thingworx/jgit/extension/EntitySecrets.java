@@ -30,28 +30,16 @@ import org.w3c.dom.NodeList;
 import org.xml.sax.SAXException;
 
 /**
- * Keeps PASSWORD values on the server they belong to, for every entity type.
+ * Keeps PASSWORD values, and every table that contains one, on the server they belong to, for every
+ * entity type.
  *
- * <p>The platform's source-control export blanks PASSWORD values, and its import then writes those
- * blanks over the live ones. So {@link #remove} takes secrets out of the XML, on export and again
- * on import, and {@link #restore} puts the live ones back into the file that is imported:
+ * <p>The rule has no exceptions: {@link #remove} leaves them out of Git, and an import keeps what
+ * the server has. The platform's source-control export only blanks PASSWORD values, and its import
+ * then writes those blanks over the live ones.
  *
- * <table>
- *   <caption>How each kind of secret is treated</caption>
- *   <tr><th>Secret</th><th>In Git</th><th>Import</th></tr>
- *   <tr><td>Property value that is a PASSWORD, or an INFOTABLE with a PASSWORD field</td>
- *       <td>left out</td><td>the platform keeps the live value of a property not in the file</td></tr>
- *   <tr><td>The same in a User's {@code UserExtensions}</td>
- *       <td>left out</td><td>live value restored</td></tr>
- *   <tr><td>Multi-row configuration table with a PASSWORD field</td>
- *       <td>left out</td><td>live table restored</td></tr>
- *   <tr><td>Single-row configuration table with a PASSWORD field, such as a database connection</td>
- *       <td>kept, with the PASSWORD blank</td><td>live PASSWORD restored, the rest from Git</td></tr>
- * </table>
- *
- * <p>A table of keys or sign-ins is useless without its secrets, so it is left out whole. A
- * single-row table holds an entity's settings, which belong in Git. Leaving a configuration table
- * out of an import resets it, so those have to be restored.
+ * <p>The platform keeps the live value of a property that is not in the imported file, but resets a
+ * configuration table that is not, and a User's {@code UserExtensions} is one. So {@link #restore}
+ * puts those live tables and values back into the file that is imported.
  *
  * <p>Live secrets are copied in their server-encrypted form and never decrypted.
  */
@@ -63,6 +51,11 @@ final class EntitySecrets {
     /** Whether a property of an entity is defined as a secret; see {@link #DEFINITIONS}. */
     interface Definitions {
         boolean isSecret(String entityTag, String entityName, String property);
+
+        /** Whether a DataShape has a PASSWORD field. */
+        default boolean isSecretShape(String dataShape) {
+            return hasPasswordField(dataShape);
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -75,7 +68,9 @@ final class EntitySecrets {
         FileRepositoryManager.collectXmlFilesOnDisk(folder.toFile(), files);
         for (File file : files) {
             String xml = Files.readString(file.toPath(), StandardCharsets.UTF_8);
-            if (!xml.contains("PASSWORD") && !xml.contains("<ThingProperties>")) continue;
+            if (!xml.contains("PASSWORD")
+                    && !xml.contains("aspect.dataShape")
+                    && !xml.contains("<ThingProperties>")) continue;
             Document document;
             try {
                 document = parse(xml);
@@ -107,22 +102,17 @@ final class EntitySecrets {
             }
         }
         for (Element table : tables(entity)) {
-            List<String> secretFields = secretFields(table);
-            Element rows = child(table, "Rows");
             if (isUserExtensions(entity, table)) {
+                Element rows = child(table, "Rows");
                 for (Element row : children(rows, "Row")) {
                     if (isSecret(entity, row, rowName(row), definitions)) {
                         rows.removeChild(row);
                         changed = true;
                     }
                 }
-            } else if (!secretFields.isEmpty() && isMultiRow(table)) {
+            } else if (hasSecretField(table, definitions)) {
                 table.getParentNode().removeChild(table);
                 changed = true;
-            } else if (!secretFields.isEmpty()) {
-                for (Element row : children(rows, "Row")) {
-                    for (String field : secretFields) changed |= clear(child(row, field));
-                }
             }
         }
         return changed;
@@ -176,19 +166,14 @@ final class EntitySecrets {
             for (Element candidate : children(child(entity, container), liveTable.getTagName())) {
                 if (name.equals(candidate.getAttribute("name"))) table = candidate;
             }
-            List<String> secretFields = secretFields(liveTable);
             if (isUserExtensions(live, liveTable)) {
                 changed |= restoreExtensions(entity, container, table, liveTable, definitions);
-            } else if (secretFields.isEmpty()) {
-                continue;
-            } else if (isMultiRow(liveTable)) {
+            } else if (hasSecretField(liveTable, definitions)) {
                 if (children(child(liveTable, "Rows"), "Row").isEmpty()) continue;
                 if (removedFromDefinitions(entity, live, name)) continue;
                 if (table != null) table.getParentNode().removeChild(table);
                 append(entity, container, liveTable);
                 changed = true;
-            } else if (table != null) {
-                changed |= restoreFields(table, liveTable, secretFields);
             }
         }
         return changed;
@@ -204,25 +189,6 @@ final class EntitySecrets {
             if (table.equals(definition.getAttribute("name"))) return true;
         }
         return false;
-    }
-
-    /** Copies the PASSWORD fields of a single-row table that are still PASSWORD fields in Git. */
-    private static boolean restoreFields(Element table, Element liveTable, List<String> fields) {
-        List<String> declared = secretFields(table);
-        List<Element> rows = children(child(table, "Rows"), "Row");
-        List<Element> liveRows = children(child(liveTable, "Rows"), "Row");
-        if (rows.isEmpty() || liveRows.isEmpty()) return false;
-        boolean changed = false;
-        for (String field : fields) {
-            Element secret = child(liveRows.get(0), field);
-            if (!declared.contains(field) || secret == null) continue;
-            if (secret.getTextContent().isBlank()) continue;
-            Element existing = child(rows.get(0), field);
-            if (existing != null) rows.get(0).removeChild(existing);
-            rows.get(0).appendChild(table.getOwnerDocument().importNode(secret, true));
-            changed = true;
-        }
-        return changed;
     }
 
     /** Adds the live extension properties that are secret or that the Git copy does not have. */
@@ -327,8 +293,11 @@ final class EntitySecrets {
         if (definition.getBaseType() != BaseTypes.INFOTABLE || !definition.hasDataShape()) {
             return false;
         }
-        if (!(EntityUtilities.findEntityDirect(
-                        definition.getDataShapeName(), ThingworxRelationshipTypes.DataShape)
+        return hasPasswordField(definition.getDataShapeName());
+    }
+
+    private static boolean hasPasswordField(String shapeName) {
+        if (!(EntityUtilities.findEntityDirect(shapeName, ThingworxRelationshipTypes.DataShape)
                 instanceof com.thingworx.datashape.DataShape dataShape)) return false;
         for (FieldDefinition field : dataShape.getFields().getOrderedFieldsByOrdinal()) {
             if (field.getBaseType() == BaseTypes.PASSWORD) return true;
@@ -398,21 +367,32 @@ final class EntitySecrets {
      */
     private static boolean isSecret(
             Element entity, Element value, String property, Definitions definitions) {
-        NodeList fields = value.getElementsByTagName("FieldDefinition");
-        for (int i = 0; i < fields.getLength(); i++) {
-            if (isPassword((Element) fields.item(i))) return true;
-        }
+        if (hasSecretField(value, definitions)) return true;
         Element own = child(child(entity, "ThingShape"), "PropertyDefinitions");
         for (Element definition : children(own, "PropertyDefinition")) {
-            if (property.equals(definition.getAttribute("name")) && isPassword(definition)) {
-                return true;
-            }
+            if (property.equals(definition.getAttribute("name"))
+                    && isSecret(definition, definitions)) return true;
         }
         return definitions.isSecret(entity.getTagName(), entity.getAttribute("name"), property);
     }
 
-    private static boolean isPassword(Element definition) {
-        return "PASSWORD".equals(definition.getAttribute("baseType"));
+    /** Whether a table, or a table inside its rows, has a PASSWORD field. */
+    private static boolean hasSecretField(Element table, Definitions definitions) {
+        NodeList fields = table.getElementsByTagName("FieldDefinition");
+        for (int i = 0; i < fields.getLength(); i++) {
+            if (isSecret((Element) fields.item(i), definitions)) return true;
+        }
+        return false;
+    }
+
+    /** {@link #isSecret(FieldDefinition)} for a definition in XML. */
+    private static boolean isSecret(Element definition, Definitions definitions) {
+        String type = definition.getAttribute("baseType");
+        if ("PASSWORD".equals(type)) return true;
+        String dataShape = definition.getAttribute("aspect.dataShape");
+        return "INFOTABLE".equals(type)
+                && !dataShape.isBlank()
+                && definitions.isSecretShape(dataShape);
     }
 
     /** Every entity of an {@code <Entities>} document. */
@@ -440,29 +420,9 @@ final class EntitySecrets {
                 && USER_EXTENSIONS.equals(table.getAttribute("name"));
     }
 
-    private static boolean isMultiRow(Element table) {
-        return "true".equals(table.getAttribute("isMultiRow"));
-    }
-
-    /** The table's own PASSWORD fields, not those of tables inside its rows. */
-    private static List<String> secretFields(Element table) {
-        List<String> result = new ArrayList<>();
-        Element fields = child(child(table, "DataShape"), "FieldDefinitions");
-        for (Element field : children(fields, "FieldDefinition")) {
-            if (isPassword(field)) result.add(field.getAttribute("name"));
-        }
-        return result;
-    }
-
     private static String rowName(Element row) {
         Element name = child(row, "name");
         return name == null ? "" : name.getTextContent().trim();
-    }
-
-    private static boolean clear(Element element) {
-        if (element == null || element.getTextContent().isBlank()) return false;
-        element.setTextContent("");
-        return true;
     }
 
     static Element child(Element parent, String name) {

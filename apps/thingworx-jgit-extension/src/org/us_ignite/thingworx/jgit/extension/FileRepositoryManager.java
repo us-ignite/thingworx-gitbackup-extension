@@ -642,7 +642,7 @@ final class FileRepositoryManager {
 
     /**
      * The Data Tables of the tracked projects that are not tracked yet, each with the file that
-     * tracking it would write.
+     * tracking it would write. Tables with PASSWORD values cannot be tracked and are left out.
      */
     List<DataTableFile> availableDataTables() throws Exception {
         java.util.Set<String> tracked = new java.util.HashSet<>();
@@ -662,6 +662,8 @@ final class FileRepositoryManager {
                 } catch (IllegalArgumentException e) {
                     continue;
                 }
+                var thing = TrackedDataTables.find(name);
+                if (thing != null && TrackedDataTables.hasSecrets(thing)) continue;
                 if (tracked.add(name)) {
                     available.add(new DataTableFile(name, project.name(), relative, false));
                 }
@@ -731,15 +733,19 @@ final class FileRepositoryManager {
     String untrackDataTable(String name) throws Exception {
         synchronized (StatusExportReconciler.class) {
             DataTableFile item = requireDataTableFile(name);
-            Path root = git.getRepository().getWorkTree().toPath().toRealPath();
-            Path file = resolveRepositoryFile(root, item.file());
-            requireNoLinkComponents(root, file);
-            Files.delete(file);
-            StoredConfig config = git.getRepository().getConfig();
-            config.unsetSection(DATA_SYNC_SECTION, name);
-            config.save();
+            deleteDataTableFile(item);
             return item.file();
         }
+    }
+
+    private void deleteDataTableFile(DataTableFile item) throws Exception {
+        Path root = git.getRepository().getWorkTree().toPath().toRealPath();
+        Path file = resolveRepositoryFile(root, item.file());
+        requireNoLinkComponents(root, file);
+        Files.delete(file);
+        StoredConfig config = git.getRepository().getConfig();
+        config.unsetSection(DATA_SYNC_SECTION, item.name());
+        config.save();
     }
 
     /**
@@ -974,6 +980,16 @@ final class FileRepositoryManager {
                 }
                 // Each Data Table on its own: one that fails keeps its file as it is.
                 try {
+                    if (TrackedDataTables.hasSecrets(thing)) {
+                        // Tracked by an earlier version, or its DataShape gained a PASSWORD.
+                        deleteDataTableFile(item);
+                        skipped.add(
+                                item.name()
+                                        + " (has a PASSWORD field; "
+                                        + item.file()
+                                        + " is deleted)");
+                        continue;
+                    }
                     String current =
                             Files.readString(
                                     resolveRepositoryFile(workTree, item.file()),
@@ -1440,6 +1456,10 @@ final class FileRepositoryManager {
                     notes.add(name + " (the Data Table does not exist)");
                     continue;
                 }
+                if (TrackedDataTables.hasSecrets(thing)) {
+                    notes.add(name + " (has a PASSWORD field, so its rows stay on this server)");
+                    continue;
+                }
                 String content = Files.readString(file, StandardCharsets.UTF_8);
                 boolean mirror =
                         TrackedDataTables.MIRROR.equals(TrackedDataTables.modeOf(content, name));
@@ -1612,7 +1632,7 @@ final class FileRepositoryManager {
         for (DataTableFile item : dataTableFiles(requireTrackedProjects(), new ArrayList<>())) {
             if (!item.inGit()) continue;
             var thing = TrackedDataTables.find(item.name());
-            if (thing == null) continue;
+            if (thing == null || TrackedDataTables.hasSecrets(thing)) continue;
             String recorded = dataTableHash(item.name());
             String current =
                     TrackedDataTables.rowsHash(
