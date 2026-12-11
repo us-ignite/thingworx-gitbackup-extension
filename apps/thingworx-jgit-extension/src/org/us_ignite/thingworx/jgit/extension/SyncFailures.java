@@ -57,6 +57,11 @@ final class SyncFailures {
         add(project, collection, entity, reason(cause));
     }
 
+    /** Adds every item of {@code other}. */
+    void addAll(SyncFailures other) {
+        failures.addAll(other.failures);
+    }
+
     List<Failure> list() {
         return List.copyOf(failures);
     }

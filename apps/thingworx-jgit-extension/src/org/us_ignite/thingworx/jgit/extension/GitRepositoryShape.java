@@ -3118,7 +3118,7 @@ public class GitRepositoryShape extends Thing {
     @ThingworxServiceDefinition(
             name = "SyncToThingWorx",
             description =
-                    "Imports the files tracked by Git in the tracked project folders into ThingWorx; untracked files are never imported. Unless Force is true, refuses when ThingWorx entities changed since the last sync, because the import would overwrite them. An entity, User, project or Data Table that cannot be imported is returned as a row and keeps its ThingWorx copy; the rest is still imported.",
+                    "Imports the files tracked by Git in the tracked project folders into ThingWorx; untracked files are never imported. Unless Force is true, refuses when ThingWorx entities changed since the last sync, because the import would overwrite them. With Mode Merge, imports only the entities that changed in Git since the last sync, keeps those that changed only in ThingWorx, and returns those that changed on both sides as rows, keeping their ThingWorx copy. An entity, User, project or Data Table that cannot be imported is returned as a row and keeps its ThingWorx copy; the rest is still imported.",
             category = "",
             isAllowOverride = false,
             aspects = {"isAsync:false"})
@@ -3137,11 +3137,29 @@ public class GitRepositoryShape extends Thing {
                                     "Import even when ThingWorx entities changed since the last sync, overwriting them",
                             baseType = "BOOLEAN",
                             aspects = {"defaultValue:false"})
-                    Boolean Force) {
+                    Boolean Force,
+            @ThingworxServiceParameter(
+                            name = "Mode",
+                            description =
+                                    "Blank to import every file (see Force), or Merge to import only the entities that changed in Git since the last sync and keep those changed in ThingWorx; Force is then ignored",
+                            baseType = "STRING",
+                            aspects = {"defaultValue:"})
+                    String Mode) {
         FileRepositoryManager fileRepo = null;
         try {
             fileRepo = new FileRepositoryManager(resolveTargetThing());
-            if (!Boolean.TRUE.equals(Force)) {
+            boolean merge = isMergeMode(Mode);
+            if (Mode != null && !Mode.isBlank() && !merge) {
+                return DapResults.failure(
+                        "SyncToThingWorx",
+                        "SyncToThingWorx Error: "
+                                + Const.ERR_PREFIX_CONFIG
+                                + "Mode must be blank or Merge, not '"
+                                + Mode
+                                + "'.",
+                        ThingworxSyncActionTable.SERVICE_RESULT);
+            }
+            if (!merge && !Boolean.TRUE.equals(Force)) {
                 String warning = OverwriteWarning.forChanges(fileRepo.changedSinceSync());
                 if (!warning.isEmpty()) {
                     return DapResults.failure(
@@ -3152,7 +3170,12 @@ public class GitRepositoryShape extends Thing {
             }
             FileRepositoryManager.ImportResult result;
             try {
-                result = fileRepo.importProjectEntities();
+                result = fileRepo.importProjectEntities(merge);
+            } catch (IllegalStateException noState) {
+                return DapResults.failure(
+                        "SyncToThingWorx",
+                        "SyncToThingWorx Error: " + Const.ERR_PREFIX_CONFIG + noState.getMessage(),
+                        ThingworxSyncActionTable.SERVICE_RESULT);
             } catch (Exception importEx) {
                 String failure =
                         "Importing entities into ThingWorx failed for projects '"
@@ -3171,17 +3194,25 @@ public class GitRepositoryShape extends Thing {
                 return DapResults.failure(
                         "SyncToThingWorx", message, ThingworxSyncActionTable.SERVICE_RESULT);
             }
+            SyncFailures rows = new SyncFailures();
+            rows.addAll(result.failures());
+            rows.addAll(result.conflicts());
             return DapResults.success(
                     "SyncToThingWorx",
                     message,
                     ThingworxSyncActionTable.SERVICE_RESULT,
-                    ThingworxSyncActionTable.wrap(result.failures().table()));
+                    ThingworxSyncActionTable.wrap(rows.table()));
         } catch (Exception e) {
             return DapResults.failure(
                     "SyncToThingWorx", e, ThingworxSyncActionTable.SERVICE_RESULT);
         } finally {
             if (fileRepo != null) fileRepo.close();
         }
+    }
+
+    /** Whether a SyncToThingWorx {@code Mode} asks for merge mode; case is ignored. */
+    static boolean isMergeMode(String mode) {
+        return mode != null && "merge".equalsIgnoreCase(mode.strip());
     }
 
     /** Reports staged and working-tree status. Reads Git only; it does not export ThingWorx. */
