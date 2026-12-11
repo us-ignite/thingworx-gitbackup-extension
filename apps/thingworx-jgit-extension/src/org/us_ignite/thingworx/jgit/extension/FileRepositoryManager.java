@@ -945,8 +945,82 @@ final class FileRepositoryManager {
         synchronized (StatusExportReconciler.class) {
             result = syncFromThingWorxLocked();
         }
-        if (result.failures().isEmpty()) recordSync(started);
+        if (result.failures().isEmpty()) {
+            recordSync(started);
+            try {
+                recordExportState();
+            } catch (IOException e) {
+                warn("Could not record the {} of {}", "sync state", e);
+            }
+        }
         return result;
+    }
+
+    /**
+     * Records the merge state after a complete export (see {@link SyncMerge.State#afterExport}):
+     * every file in the tracked project folders now holds what ThingWorx has.
+     */
+    private void recordExportState() throws IOException {
+        org.eclipse.jgit.lib.Repository repository = git.getRepository();
+        Path root = repository.getWorkTree().toPath().toRealPath();
+        java.util.Map<String, SyncMerge.Exported> exported = new java.util.TreeMap<>();
+        try (org.eclipse.jgit.lib.ObjectInserter inserter = repository.newObjectInserter()) {
+            for (TrackedProject project : requireTrackedProjects()) {
+                String relative = projectFolder(project);
+                Path folder = resolveRepositoryPath(root, relative);
+                String prefix = relative.replace('\\', '/').replaceAll("^/+|/+$", "") + "/";
+                for (String path : entityFiles(folder)) {
+                    byte[] content = Files.readAllBytes(folder.resolve(path));
+                    exported.put(
+                            prefix + path,
+                            new SyncMerge.Exported(
+                                    entityKey(path, content),
+                                    SyncMerge.insertBlob(inserter, content)));
+                }
+            }
+            SyncMerge.State.read(repository)
+                    .afterExport(exported, committedBlobs(repository))
+                    .write(repository, inserter);
+        }
+    }
+
+    /**
+     * The entity files below a project folder, relative to it with {@code /} separators: the
+     * {@code .xml} and {@code .json} files in its collection folders. Symbolic links and names
+     * starting with a dot are skipped.
+     */
+    static List<String> entityFiles(Path folder) throws IOException {
+        List<String> files = new ArrayList<>();
+        if (!Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS)) return files;
+        try (var paths = Files.walk(folder)) {
+            for (Path file : (Iterable<Path>) paths::iterator) {
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) continue;
+                String relative = folder.relativize(file).toString().replace('\\', '/');
+                if (collectionOfPath(relative) == null) continue;
+                boolean hidden = false;
+                for (String part : relative.split("/")) hidden |= part.startsWith(".");
+                if (hidden) continue;
+                String lower = relative.toLowerCase(java.util.Locale.ROOT);
+                if (lower.endsWith(".xml") || lower.endsWith(".json")) files.add(relative);
+            }
+        }
+        java.util.Collections.sort(files);
+        return files;
+    }
+
+    /** The blob of every file in {@code HEAD}, by path; empty before the first commit. */
+    private static java.util.Map<String, org.eclipse.jgit.lib.ObjectId> committedBlobs(
+            org.eclipse.jgit.lib.Repository repository) throws IOException {
+        java.util.Map<String, org.eclipse.jgit.lib.ObjectId> blobs = new java.util.HashMap<>();
+        org.eclipse.jgit.lib.ObjectId head = repository.resolve("HEAD^{tree}");
+        if (head == null) return blobs;
+        try (org.eclipse.jgit.treewalk.TreeWalk walk =
+                new org.eclipse.jgit.treewalk.TreeWalk(repository)) {
+            walk.addTree(head);
+            walk.setRecursive(true);
+            while (walk.next()) blobs.put(walk.getPathString(), walk.getObjectId(0));
+        }
+        return blobs;
     }
 
     /** A project's export: the folder it was exported to, and its collections that failed. */
@@ -1367,14 +1441,52 @@ final class FileRepositoryManager {
      *     failed
      */
     ImportResult importProjectEntities() throws Exception {
+        return importProjectEntities(false);
+    }
+
+    /** Why merge mode refuses to run before a sync has recorded its state. */
+    static final String NO_SYNC_STATE =
+            "Merge needs the state of the last sync, which this repository has not recorded yet."
+                    + " Run Sync to ThingWorx with Force, or Sync from ThingWorx, once first.";
+
+    /**
+     * Like {@link #importProjectEntities()}. In merge mode only the entities that changed in Git
+     * and not in ThingWorx since the last sync are imported; one that changed only in ThingWorx
+     * keeps its ThingWorx copy, and one that changed on both sides is kept and reported in {@link
+     * ImportResult#conflicts()}. See {@link SyncMerge}. Either way the state of this sync is
+     * recorded for the next merge.
+     *
+     * @throws IllegalStateException in merge mode, when no sync has recorded its state yet
+     */
+    ImportResult importProjectEntities(boolean mergeMode) throws Exception {
         // Never import files that still contain conflict markers or a half-finished merge.
         ConflictWorkflow.requireNotInProgress(git);
         List<TrackedProject> projects = requireTrackedProjects();
         IServiceProvider resource = requireSourceControlPermission(IMPORT_SERVICE);
+        org.eclipse.jgit.lib.Repository repository = git.getRepository();
+        SyncMerge.State state = SyncMerge.State.read(repository);
+        if (mergeMode && !state.recorded) throw new IllegalStateException(NO_SYNC_STATE);
+        java.util.Set<String> modified = modifiedSinceSync().keySet();
+        try (org.eclipse.jgit.lib.ObjectInserter inserter = repository.newObjectInserter()) {
+            SyncMerge merge = new SyncMerge(inserter, state, !mergeMode, modified);
+            ImportResult result = importWith(merge, resource, projects);
+            try {
+                merge.finish(result.failures().list()).write(repository, inserter);
+            } catch (IOException e) {
+                warn("Could not record the {} of {}", "sync state", e);
+            }
+            return result;
+        }
+    }
+
+    private ImportResult importWith(
+            SyncMerge merge, IServiceProvider resource, List<TrackedProject> projects)
+            throws Exception {
         java.util.Set<String> trackedPaths = trackedPaths();
         SyncFailures failures = new SyncFailures();
+        SyncFailures conflicts = new SyncFailures();
         // Users first, so Groups and Organizations imported below can refer to them.
-        UserImport users = importUsers(resource, projects, trackedPaths, failures);
+        UserImport users = importUsers(resource, projects, trackedPaths, failures, merge, conflicts);
         boolean imported = !users.imported().isEmpty();
         List<String> untracked = new ArrayList<>();
         for (TrackedProject project : projects) {
@@ -1392,7 +1504,9 @@ final class FileRepositoryManager {
                         project,
                         trackedPaths,
                         untracked,
-                        failures)) {
+                        failures,
+                        merge,
+                        conflicts)) {
                     imported = true;
                 }
             } catch (Exception e) {
@@ -1401,14 +1515,80 @@ final class FileRepositoryManager {
             }
         }
         // After the entities, so each Data Table and its DataShape are current before its rows.
-        DataImport data = importDataTables(projects, trackedPaths, untracked, failures);
+        DataImport data =
+                importDataTables(projects, trackedPaths, untracked, failures, merge, conflicts);
         if (!data.imported().isEmpty()) imported = true;
         // Imported entities now carry modified dates up to this point, so take it afterwards. An
         // entity that failed keeps the ThingWorx copy, which was not modified, so it is not
         // reported as a ThingWorx change; Sync from ThingWorx shows it against Git instead.
         recordSync(System.currentTimeMillis());
+        Merged merged =
+                merge.force()
+                        ? null
+                        : new Merged(
+                                merge.keys(SyncMerge.Action.IMPORT),
+                                merge.keys(SyncMerge.Action.KEEP),
+                                conflicts);
         return new ImportResult(
-                imported, untracked, users.created(), data.imported(), data.notes(), failures);
+                imported,
+                untracked,
+                users.created(),
+                data.imported(),
+                data.notes(),
+                failures,
+                merged);
+    }
+
+    /**
+     * What a merge-mode sync decided: the entities it imported from Git, those it kept from
+     * ThingWorx, and the conflicts, which were kept too.
+     */
+    record Merged(List<String> imported, List<String> kept, SyncFailures conflicts) {}
+
+    /**
+     * Whether {@code merge} imports a Git file, given its path relative to its project folder.
+     * A conflict is added to {@code conflicts}.
+     */
+    private boolean mergeImports(
+            SyncMerge merge,
+            SyncFailures conflicts,
+            String project,
+            String repositoryPath,
+            String relative,
+            Path file) {
+        try {
+            byte[] content = Files.readAllBytes(file);
+            String key = entityKey(relative, content);
+            SyncMerge.Action action = merge.decide(repositoryPath, key, project, content);
+            if (action == SyncMerge.Action.CONFLICT) {
+                conflicts.add(
+                        project,
+                        java.util.Objects.toString(collectionOfPath(relative), ""),
+                        key.substring(key.indexOf('/') + 1),
+                        SyncMerge.CONFLICT_REASON);
+            }
+            return action == SyncMerge.Action.IMPORT;
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * The {@link SyncMerge#key} of an entity file, given its path relative to its project folder:
+     * a Data Table by its file name, any other entity by the name in its XML.
+     */
+    static String entityKey(String relative, byte[] content) {
+        String clean = relative.replace('\\', '/');
+        String collection = collectionOfPath(clean);
+        String file = clean.substring(clean.lastIndexOf('/') + 1);
+        if (TrackedDataTables.DATA_FOLDER.equals(collection)) {
+            return SyncMerge.key(collection, file.replaceFirst("\\.json$", ""));
+        }
+        String name =
+                SyncFailures.entityName(
+                        new String(content, StandardCharsets.UTF_8),
+                        file.replaceFirst("\\.xml$", ""));
+        return SyncMerge.key(collection, name);
     }
 
     /**
@@ -1423,7 +1603,23 @@ final class FileRepositoryManager {
             List<String> createdUsers,
             List<String> dataTables,
             List<String> dataTableNotes,
-            SyncFailures failures) {}
+            SyncFailures failures,
+            Merged merged) {
+        ImportResult(
+                boolean imported,
+                List<String> untracked,
+                List<String> createdUsers,
+                List<String> dataTables,
+                List<String> dataTableNotes,
+                SyncFailures failures) {
+            this(imported, untracked, createdUsers, dataTables, dataTableNotes, failures, null);
+        }
+
+        /** The conflicts of a merge-mode sync; empty otherwise. */
+        SyncFailures conflicts() {
+            return merged == null ? new SyncFailures() : merged.conflicts();
+        }
+    }
 
     /** The Data Tables whose rows were imported, and those left alone with why. */
     record DataImport(List<String> imported, List<String> notes) {}
@@ -1436,7 +1632,9 @@ final class FileRepositoryManager {
             List<TrackedProject> projects,
             java.util.Set<String> trackedPaths,
             List<String> untracked,
-            SyncFailures failures)
+            SyncFailures failures,
+            SyncMerge merge,
+            SyncFailures conflicts)
             throws Exception {
         List<String> notes = new ArrayList<>();
         List<String> imported = new ArrayList<>();
@@ -1458,6 +1656,11 @@ final class FileRepositoryManager {
                 }
                 if (TrackedDataTables.hasSecrets(thing)) {
                     notes.add(name + " (has a PASSWORD field, so its rows stay on this server)");
+                    continue;
+                }
+                String relative =
+                        TrackedDataTables.DATA_FOLDER + "/" + file.getFileName().toString();
+                if (!mergeImports(merge, conflicts, item.project(), item.file(), relative, file)) {
                     continue;
                 }
                 String content = Files.readString(file, StandardCharsets.UTF_8);
@@ -1496,7 +1699,9 @@ final class FileRepositoryManager {
             IServiceProvider resource,
             List<TrackedProject> projects,
             java.util.Set<String> trackedPaths,
-            SyncFailures failures)
+            SyncFailures failures,
+            SyncMerge merge,
+            SyncFailures conflicts)
             throws Exception {
         java.util.Map<String, UserSync.GitUser> users = new java.util.LinkedHashMap<>();
         java.util.Map<String, String> projectOf = new java.util.HashMap<>();
@@ -1508,7 +1713,20 @@ final class FileRepositoryManager {
             if (!Files.isDirectory(folder, LinkOption.NOFOLLOW_LINKS)) continue;
             String prefix = relative.replace('\\', '/').replaceAll("^/+|/+$", "") + "/";
             for (UserSync.GitUser user :
-                    UserSync.collect(folder, path -> trackedPaths.contains(prefix + path))) {
+                    UserSync.collect(
+                            folder,
+                            path ->
+                                    trackedPaths.contains(prefix + path)
+                                            // Users stored with other entities are rare and
+                                            // follow their file's own decision.
+                                            && (!UserSync.USERS.equals(collectionOfPath(path))
+                                                    || mergeImports(
+                                                    merge,
+                                                    conflicts,
+                                                    project.name(),
+                                                    prefix + path,
+                                                    path,
+                                                    folder.resolve(path))))) {
                 if (users.putIfAbsent(user.name(), user) == null) {
                     projectOf.put(user.name(), project.name());
                 }
@@ -1605,12 +1823,27 @@ final class FileRepositoryManager {
      * rather than exporting, so it stays fast for large projects. Project entities themselves are
      * left out. Entities deleted in ThingWorx, and property values written at runtime, do not
      * change a modified date and are not reported. When the repository was never synced, every
-     * entity in the tracked projects counts as changed.
+     * entity in the tracked projects counts as changed. Entities a merge-mode sync kept from
+     * ThingWorx, which still differ from Git, are reported too (see {@link SyncMerge}).
      */
     List<String> changedSinceSync() throws Exception {
+        java.util.Map<String, String> changed = modifiedSinceSync();
+        List<String> labels = new ArrayList<>(changed.values());
+        for (String key : SyncMerge.State.read(git.getRepository()).diverged) {
+            if (!changed.containsKey(key)) labels.add(key + " (kept at an earlier sync)");
+        }
+        return labels;
+    }
+
+    /**
+     * The entities whose modified date is after the last sync, and the Data Tables whose rows
+     * changed, by key ({@link SyncMerge#key}) with a label for messages; see {@link
+     * #changedSinceSync}.
+     */
+    private java.util.Map<String, String> modifiedSinceSync() throws Exception {
         requireImportPermissions();
         long since = lastSync();
-        List<String> changed = new ArrayList<>();
+        java.util.Map<String, String> changed = new java.util.LinkedHashMap<>();
         for (TrackedProject tracked : requireTrackedProjects()) {
             RootEntity found =
                     EntityUtilities.findEntity(tracked.name(), ThingworxRelationshipTypes.Project);
@@ -1619,11 +1852,14 @@ final class FileRepositoryManager {
                 // The Project itself only groups the entities and changes whenever one is added,
                 // so it is not a change worth protecting.
                 if (reference.getType() == ThingworxRelationshipTypes.Project) continue;
-                if (!tracked.syncs(SyncedEntityTypes.collectionOf(reference.getType()))) continue;
+                String collection = SyncedEntityTypes.collectionOf(reference.getType());
+                if (!tracked.syncs(collection)) continue;
                 RootEntity entity =
                         EntityUtilities.findEntity(reference.getName(), reference.getType());
                 if (entity != null && modifiedAfter(entity, since)) {
-                    changed.add(reference.getType() + " " + reference.getName());
+                    changed.put(
+                            SyncMerge.key(collection, reference.getName()),
+                            reference.getType() + " " + reference.getName());
                 }
             }
         }
@@ -1637,7 +1873,11 @@ final class FileRepositoryManager {
             String current =
                     TrackedDataTables.rowsHash(
                             TrackedDataTables.export(thing, TrackedDataTables.MIRROR), item.name());
-            if (!current.equals(recorded)) changed.add("rows of Data Table " + item.name());
+            if (!current.equals(recorded)) {
+                changed.put(
+                        SyncMerge.key(TrackedDataTables.DATA_FOLDER, item.name()),
+                        "rows of Data Table " + item.name());
+            }
         }
         return changed;
     }
@@ -1678,7 +1918,9 @@ final class FileRepositoryManager {
             TrackedProject tracked,
             java.util.Set<String> trackedPaths,
             List<String> untracked,
-            SyncFailures failures)
+            SyncFailures failures,
+            SyncMerge merge,
+            SyncFailures conflicts)
             throws Exception {
         String project = tracked.name();
         String prefix = relative.replace('\\', '/').replaceAll("^/+|/+$", "") + "/";
@@ -1697,9 +1939,19 @@ final class FileRepositoryManager {
                                     return false;
                                 // Entity types the project does not sync are left alone.
                                 if (!tracked.syncs(collectionOfPath(path))) return false;
-                                if (trackedPaths.contains(prefix + path)) return true;
-                                untracked.add(prefix + path);
-                                return false;
+                                if (!trackedPaths.contains(prefix + path)) {
+                                    untracked.add(prefix + path);
+                                    return false;
+                                }
+                                // Users were decided, and imported, on their own.
+                                if (UserSync.USERS.equals(collectionOfPath(path))) return true;
+                                return mergeImports(
+                                        merge,
+                                        conflicts,
+                                        project,
+                                        prefix + path,
+                                        path,
+                                        folder.resolve(path));
                             });
             if (!skipped.isEmpty()) {
                 com.thingworx.logging.LogUtilities.getInstance()

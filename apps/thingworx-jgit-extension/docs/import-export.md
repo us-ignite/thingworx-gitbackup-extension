@@ -42,6 +42,32 @@ of exporting, so it is quick. It does not see entities deleted in ThingWorx, or 
 written at runtime, because neither changes a modified date. A repository that was never synced
 treats every entity in its tracked projects as changed.
 
+### Merge mode
+
+`SyncToThingWorx` with `Mode=Merge` decides each entity on its own, with a three-way comparison
+between the Git file, ThingWorx, and the state at the last sync:
+
+| Changed in Git | Changed in ThingWorx | Result |
+| --- | --- | --- |
+| Yes | No | The Git file is imported |
+| No | Yes | The ThingWorx copy is kept |
+| Yes | Yes | A conflict: the ThingWorx copy is kept and a row is returned |
+| No | No | Nothing is done |
+
+An entity changed in Git when its file differs from the one ThingWorx was last synced with. It
+changed in ThingWorx when its modified date is after the last sync, when its Data Table rows changed,
+or when an earlier merge kept it. A conflict is reported as a `GIT.ThingworxSyncAction` row whose
+`Reason` says it changed on both sides. `Error` stays `false`, and the message counts the entities
+imported, kept and in conflict. To resolve a conflict, run Sync from ThingWorx, merge the exported
+file with the Git change, commit, and sync again. An exported change that is committed unchanged is
+recognized as already in ThingWorx and is not a conflict.
+
+The state of the last sync is kept in the repository as a commit under `refs/thingworx/sync`. It is
+not on any branch, is never pushed, and is not shown in history. Every Sync to ThingWorx, and every
+complete Sync from ThingWorx, records it. Merge mode needs a recorded state, so it refuses until one
+sync has run: use Sync to ThingWorx with `Force=true`, or Sync from ThingWorx, once first. As with the
+default check, deletions in ThingWorx and property values written at runtime are not detected.
+
 Users are imported first, one at a time, so Groups and Organizations can refer to them; see
 [Users](#users). ApplicationKeys whose stored secret ThingWorx cannot decrypt are never imported; see
 the extension log for any key that was skipped. Review ThingWorx logs after an import, especially

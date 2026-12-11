@@ -220,7 +220,9 @@ final class ResultMessages {
     static String importMessage(FileRepositoryManager.ImportResult result) {
         SyncFailures failures = result.failures();
         String message;
-        if (failures.isEmpty()) {
+        if (result.merged() != null) {
+            message = mergeLead(result.merged());
+        } else if (failures.isEmpty()) {
             message =
                     result.imported()
                             ? "Repository entities imported into ThingWorx."
@@ -245,6 +247,40 @@ final class ResultMessages {
                     failures.note("not imported")
                             + " They keep their ThingWorx copy; fix them in Git and sync again.";
         }
+        if (result.merged() != null) message += conflictsNote(result.merged().conflicts());
         return message;
+    }
+
+    /**
+     * The first sentence of a merge-mode result, such as {@code "Merged with ThingWorx: 3 entities
+     * imported from Git, 2 kept from ThingWorx, 1 conflict."}.
+     */
+    static String mergeLead(FileRepositoryManager.Merged merged) {
+        int imported = merged.imported().size();
+        String message =
+                "Merged with ThingWorx: "
+                        + imported
+                        + (imported == 1 ? " entity" : " entities")
+                        + " imported from Git, "
+                        + merged.kept().size()
+                        + " kept from ThingWorx";
+        int conflicts = merged.conflicts().size();
+        if (conflicts > 0) message += ", " + conflicts + (conflicts == 1 ? " conflict" : " conflicts");
+        return message + ".";
+    }
+
+    /** Names the conflicts of a merge-mode sync and what to do about them; blank when none. */
+    static String conflictsNote(SyncFailures conflicts) {
+        if (conflicts.isEmpty()) return "";
+        List<String> shown = new ArrayList<>();
+        List<SyncFailures.Failure> all = conflicts.list();
+        for (SyncFailures.Failure conflict : all.subList(0, Math.min(all.size(), SyncFailures.SHOWN))) {
+            shown.add(conflict.item());
+        }
+        String names = String.join(", ", shown);
+        if (all.size() > shown.size()) names += " and " + (all.size() - shown.size()) + " more";
+        return " Changed in both Git and ThingWorx, so the ThingWorx copy was kept: "
+                + names
+                + ". Run Sync from ThingWorx, merge them in Git, and sync again.";
     }
 }
